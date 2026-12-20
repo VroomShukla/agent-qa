@@ -1,0 +1,26 @@
+{
+  "name": "agent-qa",
+  "version": "0.1.0",
+  "description": "An independent QA system for AI coding agents.",
+  "type": "module",
+  "bin": {
+    "agent-qa": "./bin/agent-qa.js"
+  },
+  "exports": {
+    ".": "./src/cli.js"
+  },
+  "files": [
+    "bin/",
+    "src/"
+  ],
+  "scripts": {
+    "start": "node ./bin/agent-qa.js",
+    "build": "node --check ./src/cli.js && node --check ./bin/agent-qa.js",
+    "test": "node --test",
+    "agent-qa": "node ./bin/agent-qa.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}
