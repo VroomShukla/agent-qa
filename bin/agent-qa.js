@@ -2,4 +2,6 @@
 
 import { run } from "../src/cli.js";
 
-process.exitCode = run(process.argv.slice(2));
+const args = process.argv.slice(2);
+process.exitCode = await run(args);
+if (args[0] === "init" && process.stdin.isTTY) process.stdin.destroy();

@@ -1,17 +1,40 @@
 import { readFileSync } from "node:fs";
+import { initializeProject } from "./init.js";
+import {
+  runInstallCommand,
+  runListCommand,
+  runRemoveCommand,
+  runStatusCommand,
+} from "./integrations/commands.js";
 
 const packageJsonUrl = new URL("../package.json", import.meta.url);
 const { version } = JSON.parse(readFileSync(packageJsonUrl, "utf8"));
 
 export const helpText = `Usage: agent-qa [options]
 
+Commands:
+  init                       Set up Agent QA in the current project
+  integrations list          List supported coding agent integrations
+  integrations status [agent] Check integration installation status
+  integrations install [agent] Install the integration for a coding agent
+  integrations remove [agent]  Remove the integration for a coding agent
+
 Options:
   -h, --help       Show this help message
   -v, --version    Show the installed version
 `;
 
-export function run(args, io = process) {
-  if (args.length === 0 || args.includes("--help") || args.includes("-h")) {
+export const integrationsHelpText = `Usage: agent-qa integrations <command>
+
+Commands:
+  list                List available coding agent integrations
+  status [agent]      Check installation status for the selected agent
+  install [agent]     Install the integration for a coding agent
+  remove [agent]      Remove the integration for a coding agent
+`;
+
+export async function run(args, io = process, cwd = process.cwd()) {
+  if (args.length === 0 || args[0] === "--help" || args[0] === "-h") {
     io.stdout.write(helpText);
     return 0;
   }
@@ -21,6 +44,43 @@ export function run(args, io = process) {
     return 0;
   }
 
-  io.stderr.write(`Unknown option: ${args[0]}\nRun 'agent-qa --help' to see available options.\n`);
+  if (args[0] === "init" && args.length === 1) {
+    try {
+      await initializeProject({ cwd, input: io.stdin, output: io.stdout });
+      return 0;
+    } catch (error) {
+      io.stderr.write(`Initialization failed: ${error.message}\n`);
+      return 1;
+    }
+  }
+
+  if (args[0] === "integrations") {
+    const rest = args.slice(1);
+    try {
+      if (rest.length === 0 || (rest.length === 1 && rest[0] === "list")) {
+        return await runListCommand({ output: io.stdout });
+      }
+      if (rest[0] === "status") {
+        return await runStatusCommand({ args: rest.slice(1), cwd, output: io.stdout });
+      }
+      if (rest[0] === "install") {
+        return await runInstallCommand({ args: rest.slice(1), cwd, output: io.stdout });
+      }
+      if (rest[0] === "remove") {
+        return await runRemoveCommand({ args: rest.slice(1), cwd, output: io.stdout });
+      }
+      if (rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) {
+        io.stdout.write(integrationsHelpText);
+        return 0;
+      }
+      io.stderr.write(`Unknown integrations command or option: ${rest.join(" ")}\nRun 'agent-qa --help' to see available commands.\n`);
+      return 1;
+    } catch (error) {
+      io.stderr.write(`Integration command failed: ${error.message}\n`);
+      return 1;
+    }
+  }
+
+  io.stderr.write(`Unknown command or option: ${args[0]}\nRun 'agent-qa --help' to see available commands.\n`);
   return 1;
 }

@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "project": {
+    "name": "agent-qa",
+    "root": "C:\\Users\\rajan\\.codex\\.chatgpt-projects\\g-p-6b283a52d238819198d0deba9a4082d9",
+    "setup": {
+      "languages": [
+        "JavaScript"
+      ],
+      "manifests": [
+        "package.json"
+      ],
+      "packageManager": "npm",
+      "scripts": {
+        "start": "node ./bin/agent-qa.js",
+        "build": "node --check ./src/cli.js && node --check ./src/init.js && node --check ./src/config.js && node --check ./src/integrations/index.js && node --check ./src/integrations/commands.js && node --check ./src/integrations/adapters/claude-code.js && node --check ./src/integrations/adapters/claude-code-hook.mjs && node --check ./src/integrations/adapters/openai-codex.js && node --check ./src/integrations/adapters/openai-codex-hook.mjs && node --check ./bin/agent-qa.js",
+        "test": "node --test",
+        "agent-qa": "node ./bin/agent-qa.js"
+      }
+    }
+  },
+  "codingAgent": {
+    "name": "OpenAI Codex",
+    "source": "detected"
+  },
+  "developmentServer": {
+    "command": "npm run start",
+    "source": "detected"
+  }
+}

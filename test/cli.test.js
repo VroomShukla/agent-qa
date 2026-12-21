@@ -30,5 +30,5 @@ test("reports unknown options", () => {
   const result = execute(["--unknown"]);
 
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /Unknown option: --unknown/);
+  assert.match(result.stderr, /Unknown command or option: --unknown/);
 });
