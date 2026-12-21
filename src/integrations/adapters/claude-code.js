@@ -6,7 +6,7 @@ import { createAdapter } from "../adapter.js";
 import { createEvent, storeEvent } from "../events.js";
 
 const HOOK_SCRIPT_NAME = "agent-qa-claude-code.mjs";
-const HOOK_EVENTS = ["Stop", "SessionEnd"];
+const HOOK_EVENTS = ["UserPromptSubmit", "Stop", "SessionEnd"];
 const HOOK_COMMAND = `node "\${CLAUDE_PROJECT_DIR}/.claude/hooks/${HOOK_SCRIPT_NAME}"`;
 
 function isPlainObject(value) {
@@ -233,7 +233,7 @@ export const claudeCodeAdapter = createAdapter({
   id: "claude-code",
   name: "Claude Code",
   aliases: ["claude", "claudecode"],
-  description: "Connects Claude Code through project-level Stop and SessionEnd hooks.",
+  description: "Connects Claude Code through project-level UserPromptSubmit, Stop, and SessionEnd hooks.",
   implemented: true,
   status,
   install,

@@ -7,7 +7,7 @@ import { createEvent, storeEvent } from "../events.js";
 
 const HOOK_SCRIPT_NAME = "agent-qa-gemini-cli.mjs";
 const HOOK_NAME = "agent-qa-gemini-cli";
-const HOOK_EVENTS = ["AfterAgent", "SessionEnd"];
+const HOOK_EVENTS = ["BeforeAgent", "AfterAgent", "SessionEnd"];
 const HOOK_COMMAND = `node ".gemini/hooks/${HOOK_SCRIPT_NAME}"`;
 const HOOK_TIMEOUT_MS = 10000;
 const ACTIVATION = "automatic after first-run hook warning";
@@ -100,7 +100,7 @@ function newHandler() {
     type: "command",
     command: HOOK_COMMAND,
     timeout: HOOK_TIMEOUT_MS,
-    description: "Notifies Agent QA when a Gemini CLI turn or session ends.",
+    description: "Notifies Agent QA about Gemini CLI prompt, turn, and session events.",
   };
 }
 
@@ -262,7 +262,7 @@ export const geminiCliAdapter = createAdapter({
   id: "gemini-cli",
   name: "Gemini CLI",
   aliases: ["gemini", "geminicli"],
-  description: "Connects Gemini CLI through project-level AfterAgent and SessionEnd hooks.",
+  description: "Connects Gemini CLI through project-level BeforeAgent, AfterAgent, and SessionEnd hooks.",
   implemented: true,
   status,
   install,

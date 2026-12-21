@@ -6,7 +6,7 @@ import { createAdapter } from "../adapter.js";
 import { createEvent, storeEvent } from "../events.js";
 
 const HOOK_SCRIPT_NAME = "agent-qa-codex.mjs";
-const HOOK_EVENTS = ["Stop", "SessionEnd"];
+const HOOK_EVENTS = ["UserPromptSubmit", "Stop", "SessionEnd"];
 const HOOK_COMMAND = `node ".codex/hooks/${HOOK_SCRIPT_NAME}"`;
 const ACTIVATION = "automatic after trust";
 const TRUST_NOTE =
@@ -91,6 +91,7 @@ function hasAgentQaHandler(groups) {
 function newHandler(eventName) {
   const handler = { type: "command", command: HOOK_COMMAND };
   if (eventName === "SessionEnd") handler.timeout = 3;
+  if (eventName === "UserPromptSubmit") handler.timeout = 10;
   return handler;
 }
 
@@ -248,7 +249,7 @@ export const openaiCodexAdapter = createAdapter({
   id: "openai-codex",
   name: "OpenAI Codex",
   aliases: ["codex", "openaicodex"],
-  description: "Connects OpenAI Codex through project-level Stop and SessionEnd hooks.",
+  description: "Connects OpenAI Codex through project-level UserPromptSubmit, Stop, and SessionEnd hooks.",
   implemented: true,
   status,
   install,

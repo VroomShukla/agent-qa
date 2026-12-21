@@ -6,6 +6,7 @@ import {
   runRemoveCommand,
   runStatusCommand,
 } from "./integrations/commands.js";
+import { runTasksCommand } from "./tasks/commands.js";
 
 const packageJsonUrl = new URL("../package.json", import.meta.url);
 const { version } = JSON.parse(readFileSync(packageJsonUrl, "utf8"));
@@ -18,6 +19,12 @@ Commands:
   integrations status [agent] Check integration installation status
   integrations install [agent] Install the integration for a coding agent
   integrations remove [agent]  Remove the integration for a coding agent
+  tasks enable               Enable original prompt capture
+  tasks disable              Disable original prompt capture
+  tasks status               Show prompt capture status
+  tasks list                 List captured tasks
+  tasks show <id>            Show a captured task
+  tasks add [options] <text> Add a prompt manually (manual fallback)
 
 Options:
   -h, --help       Show this help message
@@ -77,6 +84,15 @@ export async function run(args, io = process, cwd = process.cwd()) {
       return 1;
     } catch (error) {
       io.stderr.write(`Integration command failed: ${error.message}\n`);
+      return 1;
+    }
+  }
+
+  if (args[0] === "tasks") {
+    try {
+      return await runTasksCommand({ args: args.slice(1), cwd, output: io.stdout, input: io.stdin, errorOutput: io.stderr });
+    } catch (error) {
+      io.stderr.write(`Task command failed: ${error.message}\n`);
       return 1;
     }
   }

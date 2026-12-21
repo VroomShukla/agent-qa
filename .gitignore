@@ -4,3 +4,5 @@ dist/
 .DS_Store
 Thumbs.db
 npm-debug.log*
+.agent-qa/tasks/
+.agent-qa/events/

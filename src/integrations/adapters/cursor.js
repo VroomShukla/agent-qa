@@ -6,7 +6,7 @@ import { createAdapter } from "../adapter.js";
 import { createEvent, storeEvent } from "../events.js";
 
 const HOOK_SCRIPT_NAME = "agent-qa-cursor.mjs";
-const HOOK_EVENTS = ["stop", "sessionEnd"];
+const HOOK_EVENTS = ["beforeSubmitPrompt", "stop", "sessionEnd"];
 const HOOK_COMMAND = `node ".cursor/hooks/${HOOK_SCRIPT_NAME}"`;
 const ACTIVATION = "automatic after workspace trust";
 const TRUST_NOTE = "Cursor runs project hooks only in a trusted workspace.";
@@ -234,7 +234,7 @@ export const cursorAdapter = createAdapter({
   id: "cursor",
   name: "Cursor",
   aliases: ["cursoride"],
-  description: "Connects Cursor through project-level stop and sessionEnd hooks.",
+  description: "Connects Cursor through project-level beforeSubmitPrompt, stop, and sessionEnd hooks.",
   implemented: true,
   status,
   install,

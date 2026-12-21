@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { associateEventWithTask } from "../tasks/store.js";
 import { IntegrationError } from "./adapter.js";
 
 export const EVENT_TYPES = Object.freeze({
@@ -26,6 +27,11 @@ export function createEvent({ type, agent = null, sessionId = null, cwd = null, 
 }
 
 export async function storeEvent({ cwd, event, directory = join(cwd, ".agent-qa", "events") }) {
+  try {
+    await associateEventWithTask(cwd, event);
+  } catch {
+    // Storing the event still succeeds if task association fails.
+  }
   await mkdir(directory, { recursive: true });
   const safeType = event.type.replace(/[^a-z0-9._-]/gi, "-");
   const safeSession = String(event.sessionId ?? "session").replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 40);

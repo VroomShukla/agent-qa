@@ -7,7 +7,7 @@ import { createEvent, storeEvent } from "../events.js";
 
 const HOOK_KEY = "agent-qa";
 const HOOK_SCRIPT_NAME = "agent-qa-antigravity.mjs";
-const HOOK_EVENTS = ["Stop"];
+const HOOK_EVENTS = ["PreInvocation", "Stop"];
 const HOOK_COMMAND = `node .agents/hooks/${HOOK_SCRIPT_NAME}`;
 const HOOK_TIMEOUT_SECONDS = 10;
 const ACTIVATION = "automatic after workspace trust";
@@ -237,7 +237,7 @@ export const googleAntigravityAdapter = createAdapter({
   id: "google-antigravity",
   name: "Google Antigravity",
   aliases: ["antigravity", "googleantigravity"],
-  description: "Connects Google Antigravity through project-level Stop hooks.",
+  description: "Connects Google Antigravity through project-level PreInvocation and Stop hooks.",
   implemented: true,
   status,
   install,
