@@ -10,3 +10,6 @@ npm-debug.log*
 .agent-qa/tasks/
 .agent-qa/events/
 .agent-qa/requirements/
+.agent-qa/verification-runs/
+.agent-qa/evidence/
+.agent-qa/reports/

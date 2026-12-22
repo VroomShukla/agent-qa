@@ -579,6 +579,11 @@ async function runApproveCommand({ args, cwd, output }) {
     );
     return 0;
   }
+  if (result.reapproved) {
+    output.write(
+      `Requirement set for task ${taskId} (version ${result.set.version}) was already approved, but its approval record was missing or invalid. The set was approved again.\n`,
+    );
+  }
   output.write(`Approved requirement set v${result.set.version} for task ${taskId}.\n`);
   output.write(`Approved at: ${result.set.approvedAt}\n`);
   output.write("Earlier versions were preserved.\n");

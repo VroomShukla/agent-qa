@@ -66,6 +66,9 @@ The project uses native JavaScript modules and Node's built-in test runner, so t
 - `agent-qa requirements validate <task-id>` validates a saved requirement set.
 - `agent-qa requirements approve <task-id>` approves a reviewed requirement set.
 - `agent-qa requirements status <task-id>` shows the current status.
+- `agent-qa verify plan <task-id>` creates a verification plan from the latest approved requirement set.
+- `agent-qa verify run <run-id>` validates and runs a planned verification.
+- `agent-qa verify show <run-id>` shows the plan, verdicts, and evidence references.
 
 ## Original task capture
 
@@ -120,7 +123,7 @@ Example task record:
 - Agent QA does not send prompts to an external service during prompt capture.
 - Agent QA does not store assistant responses or full transcripts.
 - Hook scripts do not print prompt text to stdout or logs.
-- `.agent-qa/tasks/`, `.agent-qa/events/`, and `.agent-qa/requirements/` are in `.gitignore`, so private requests are not pushed by accident. `.env` and `.env.*` (except `.env.example`) are also ignored.
+  - `.agent-qa/tasks/`, `.agent-qa/events/`, and `.agent-qa/requirements/` are in `.gitignore`, so private requests are not pushed by accident. `.agent-qa/verification-runs/`, `.agent-qa/evidence/`, and `.agent-qa/reports/` are also ignored. `.env` and `.env.*` (except `.env.example`) are also ignored.
 - Do not commit these folders or environment files. Do not put API keys in `.agent-qa/config.json`.
 
 ### Task commands
@@ -335,7 +338,9 @@ agent-qa requirements status <task-id>
 agent-qa requirements list
 ```
 
-A generated set is always `draft`. It is not approved automatically. `approve` validates the set first and refuses to approve an invalid file. Only an approved set can be used by the future verification engine. Regenerating creates a new draft version and keeps all earlier versions, including approved ones. `getLatestApprovedRequirementSet` in `src/requirements/store.js` returns the newest approved set for future stages.
+A generated set is always `draft`. It is not approved automatically. `approve` validates the set first and refuses to approve an invalid file. Regenerating creates a new draft version and keeps all earlier versions, including approved ones. `getLatestApprovedRequirementSet` in `src/requirements/store.js` returns the newest approved set.
+
+Approval also writes a small approval record next to the approved set. The record stores the version, approval timestamp, and a SHA-256 hash of the exact saved content. Verification checks this record before it reads a run. If a person edits an approved set, the hash no longer matches. Verification refuses the set until the person reviews it and runs `agent-qa requirements approve <task-id>` again. Approved sets created before approval records existed also need approval again.
 
 ### AI provider architecture
 
@@ -349,7 +354,7 @@ The CLI uses `src/requirements/providers/index.js` to find providers. Ollama is 
 - Agent QA reports Gemini rate limits and service errors. It does not retry automatically. Wait and run `generate` again later.
 - The extractor flags vague instructions and conflicts. It does not ask the developer interactive questions or resolve conflicts for you.
 - Review and edit the JSON before approval. Validation checks structure and trace links, not whether the requirements are correct.
-- The verification engine, browser automation, test execution, and automatic task-completion decisions are not implemented yet.
+- The verification engine currently supports only read-only file inspection and manual review. Project tests, browser automation, project commands, and automatic task-completion decisions are not implemented yet.
 - Google Antigravity prompt capture still has the `PreInvocation` limitation described above.
 
 ### Testing requirement extraction
@@ -362,6 +367,108 @@ The CLI uses `src/requirements/providers/index.js` to find providers. Ollama is 
 4. Run `agent-qa requirements show <task-id>` and edit the JSON file if needed.
 5. Run `agent-qa requirements validate <task-id>` and `agent-qa requirements approve <task-id>`.
 6. Run `agent-qa requirements generate <task-id>` again. A new draft version appears. The approved version stays unchanged.
+
+## Verification foundation (Stage 6.1)
+
+Stage 6.1 verifies approved requirements with two methods only: read-only file inspection and manual review. It does not run project code, tests, servers, package scripts, or browsers.
+
+### What verification reads
+
+- The task and the latest approved requirement set.
+- The approval record must exist and must match the exact content hash of the selected set. Drafts, invalid sets, changed approved sets, and old approvals without a record are refused.
+- Each run saves a frozen snapshot of the approved set in `.agent-qa/verification-runs/<run-id>/requirements.snapshot.json`. The run records the set version and hash. Later requirement changes or new approved versions do not change an earlier snapshot.
+- Verification does not modify the task or the requirement set. It does not mark a task complete.
+
+### Verification commands
+
+```sh
+# Create a plan for the latest approved set
+agent-qa verify plan <task-id>
+
+# Review or edit the plan file if needed
+# File: .agent-qa/verification-runs/<run-id>/plan.json
+
+# Validate and run the plan once
+agent-qa verify run <run-id>
+
+# Show the plan or the completed verdicts and evidence references
+agent-qa verify show <run-id>
+```
+
+`verify plan` prints the run ID, requirement set version, hash, and plan file. A run ID looks like `run-<uuid>`. Each run has a unique folder, and runs are never overwritten or executed again. Create a new plan to run again.
+
+If the approved set changes after a plan is made, `verify run` refuses to execute that plan. Create a new plan.
+
+### How methods are assigned
+
+The planner uses clear rules. It does not use an AI model. It reads the approved acceptance criteria and assigns a method to each criterion. The requirement method is `file-inspection` only when every criterion uses file inspection. Otherwise it is `manual-review`.
+
+File inspection is assigned only to explicit static file facts in these forms:
+
+    The file `README.md` exists.
+    The file `config.js` contains "apiKey".
+
+Quotes or backticks can name the path and the exact text. The path is relative to the project folder. Other criteria get manual review. This includes runtime behavior, UI behavior, unclear wording, and criteria that contain unresolved ambiguity, unresolved questions, conflicts, or missing information. The planner does not resolve ambiguity with an assumption.
+
+### Edit and validate a plan
+
+The plan file is readable JSON. Before execution, a person can change a criterion to manual review or assign a different valid file check. A file check needs `file-exists` or `file-contains` and a safe relative path. A plan cannot assign file inspection to a runtime criterion. It also cannot change the approved requirement text, add requirements, remove requirements, use unsafe paths, or use unknown methods.
+
+The `run` command validates the plan before it writes evidence or verdicts. An invalid plan writes no verdicts and no reports. The run stays planned so the person can fix the plan and run it.
+
+### Verdicts
+
+- `PASS`: direct file-inspection evidence satisfies every acceptance criterion. A file that exists does not prove runtime behavior.
+- `FAIL`: direct evidence contradicts at least one acceptance criterion, such as a required file or required text that is missing.
+- `NEEDS REVIEW`: evidence is incomplete, ambiguous, inconclusive, or from manual review. Manual review never produces PASS.
+- `NOT TESTED`: a check was skipped or blocked, such as access to a secret file. The reason is recorded as evidence.
+
+The overall result uses this order: any FAIL gives FAIL. Otherwise, any NEEDS REVIEW gives NEEDS REVIEW. Otherwise, any NOT TESTED gives NOT TESTED. The result is PASS only when every approved requirement passes.
+
+Every verdict references at least one evidence item. A blocked check, a failed check, and an inconclusive check stay separate.
+
+### File inspection safety
+
+File inspection is read-only. It accepts only paths inside the initialized project folder. It rejects absolute paths, `..` path segments, path traversal, and symbolic links. It does not follow a symbolic link that points outside the project.
+
+By default it blocks `.env` files, credential files, private keys, secret files, `.git`, `.agent-qa`, and common secret directories such as `.ssh`, `.aws`, `.gnupg`, `.docker`, and `.kube`. There is no option in Stage 6.1 to override these blocks.
+
+Evidence records the file path, file size, SHA-256 hash, line numbers, short snippets, and a summary. Snippets are checked for common secret values and redacted. Files larger than 2 MB are not inspected. Binary files cannot pass a text search.
+
+### Verification files
+
+```text
+.agent-qa/verification-runs/<run-id>/run.json
+.agent-qa/verification-runs/<run-id>/requirements.snapshot.json
+.agent-qa/verification-runs/<run-id>/plan.json
+.agent-qa/verification-runs/<run-id>/verdicts.json
+.agent-qa/evidence/<run-id>/index.json
+.agent-qa/evidence/<run-id>/ev-0001.json
+.agent-qa/reports/<run-id>.json
+.agent-qa/reports/<run-id>.md
+```
+
+The evidence index stores each evidence file name, size, and SHA-256 hash. `verify show` warns when an evidence file no longer matches its hash. The JSON and Markdown reports contain the overall result, summary counts, requirement-level verdicts, explanations, and evidence details.
+
+### Verification limitations
+
+- Stage 6.1 cannot verify runtime behavior, browser behavior, UI appearance, downloads, or API responses. Those criteria get manual review and NEEDS REVIEW.
+- File inspection is text based. It checks simple static facts, not code meaning. A matching file or snippet does not prove that the application works.
+- Symbolic links are always blocked, even when they point inside the project.
+- Secret filtering uses path rules and common patterns. It cannot detect every possible secret. Do not place secrets in approved requirement text or in plan files.
+- Approval hashes cover exact file bytes. Any edit, including whitespace, invalidates the approval record. Reapprove the set and make a new plan.
+- The reports and evidence folders are ignored by Git because they can contain private requirements, file snippets, and paths.
+- Verification runs are local records. They are not a security sandbox.
+
+### Testing verification
+
+1. Run `npm run build` and `npm test`. The tests use temporary projects and do not need a live AI service.
+2. In a test project, generate or add requirements, then run `agent-qa requirements approve <task-id>`.
+3. Run `agent-qa verify plan <task-id>` and note the run ID.
+4. Optional: edit `.agent-qa/verification-runs/<run-id>/plan.json`.
+5. Run `agent-qa verify run <run-id>`.
+6. Run `agent-qa verify show <run-id>`.
+7. Open the JSON and Markdown reports in `.agent-qa/reports/`.
 
 ## Integrations
 
@@ -405,4 +512,4 @@ This integration is automatic after workspace trust. Antigravity blocks workspac
 
 Run `agent-qa integrations status` to check the installation and working state. Run `agent-qa integrations remove` to remove the Agent QA hook and script.
 
-The verification engine is not implemented yet.
+Stage 6.1 verifies only static file facts and manual review. Project tests and browser verification are not implemented yet.

@@ -8,6 +8,7 @@ import {
 } from "./integrations/commands.js";
 import { runTasksCommand } from "./tasks/commands.js";
 import { runRequirementsCommand } from "./requirements/commands.js";
+import { runVerifyCommand } from "./verification/commands.js";
 
 const packageJsonUrl = new URL("../package.json", import.meta.url);
 const { version } = JSON.parse(readFileSync(packageJsonUrl, "utf8"));
@@ -39,6 +40,9 @@ Commands:
                              Approve a reviewed requirement set
   requirements status <task-id>
                              Show the requirement set status
+  verify plan <task-id>      Plan verification for an approved requirement set
+  verify run <run-id>        Run a planned verification (file inspection and manual review only)
+  verify show <run-id>       Show a verification run and its verdicts
 
 Requirement extraction providers:
   Ollama: agent-qa requirements configure --provider ollama --model <model>
@@ -128,6 +132,21 @@ export async function run(args, io = process, cwd = process.cwd()) {
       });
     } catch (error) {
       io.stderr.write(`Requirement command failed: ${error.message}\n`);
+      return 1;
+    }
+  }
+
+  if (args[0] === "verify") {
+    try {
+      return await runVerifyCommand({
+        args: args.slice(1),
+        cwd,
+        output: io.stdout,
+        input: io.stdin,
+        errorOutput: io.stderr,
+      });
+    } catch (error) {
+      io.stderr.write(`Verification command failed: ${error.message}\n`);
       return 1;
     }
   }
