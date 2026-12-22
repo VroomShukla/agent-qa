@@ -7,6 +7,7 @@ import {
   runStatusCommand,
 } from "./integrations/commands.js";
 import { runTasksCommand } from "./tasks/commands.js";
+import { runRequirementsCommand } from "./requirements/commands.js";
 
 const packageJsonUrl = new URL("../package.json", import.meta.url);
 const { version } = JSON.parse(readFileSync(packageJsonUrl, "utf8"));
@@ -25,6 +26,25 @@ Commands:
   tasks list                 List captured tasks
   tasks show <id>            Show a captured task
   tasks add [options] <text> Add a prompt manually (manual fallback)
+  requirements configure   Configure the AI provider and model
+                             (Ollama or Google Gemini)
+  requirements generate <task-id>
+                             Extract requirements from a captured task
+  requirements list        List generated requirement sets
+  requirements show <task-id>
+                             Show the latest requirement set
+  requirements validate <task-id>
+                             Validate a saved requirement set
+  requirements approve <task-id>
+                             Approve a reviewed requirement set
+  requirements status <task-id>
+                             Show the requirement set status
+
+Requirement extraction providers:
+  Ollama: agent-qa requirements configure --provider ollama --model <model>
+  Google Gemini: set GEMINI_API_KEY in your environment, then run:
+          agent-qa requirements configure --provider gemini --model gemini-3.5-flash-lite
+          Run 'agent-qa requirements configure --help' for setup details.
 
 Options:
   -h, --help       Show this help message
@@ -93,6 +113,21 @@ export async function run(args, io = process, cwd = process.cwd()) {
       return await runTasksCommand({ args: args.slice(1), cwd, output: io.stdout, input: io.stdin, errorOutput: io.stderr });
     } catch (error) {
       io.stderr.write(`Task command failed: ${error.message}\n`);
+      return 1;
+    }
+  }
+
+  if (args[0] === "requirements") {
+    try {
+      return await runRequirementsCommand({
+        args: args.slice(1),
+        cwd,
+        output: io.stdout,
+        input: io.stdin,
+        errorOutput: io.stderr,
+      });
+    } catch (error) {
+      io.stderr.write(`Requirement command failed: ${error.message}\n`);
       return 1;
     }
   }

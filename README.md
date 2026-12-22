@@ -41,7 +41,7 @@ The project uses native JavaScript modules and Node's built-in test runner, so t
 ## Project layout
 
 - `bin/` contains the executable npm exposes as `agent-qa`.
-- `src/` contains the CLI implementation, integrations, and local task storage.
+- `src/` contains the CLI implementation, integrations, local task storage, and requirement extraction.
 - `test/` contains the built-in Node test suite.
 
 ## Available commands
@@ -59,6 +59,13 @@ The project uses native JavaScript modules and Node's built-in test runner, so t
 - `agent-qa tasks list` lists captured tasks.
 - `agent-qa tasks show <id>` shows a captured task.
 - `agent-qa tasks add [--session <id>] [--agent <name>] <prompt>` adds a prompt manually as a fallback.
+- `agent-qa requirements configure` configures the AI provider and model.
+- `agent-qa requirements generate <task-id>` extracts requirements from a captured task.
+- `agent-qa requirements list` lists generated requirement sets.
+- `agent-qa requirements show <task-id>` shows a requirement set.
+- `agent-qa requirements validate <task-id>` validates a saved requirement set.
+- `agent-qa requirements approve <task-id>` approves a reviewed requirement set.
+- `agent-qa requirements status <task-id>` shows the current status.
 
 ## Original task capture
 
@@ -110,11 +117,11 @@ Example task record:
 ### Privacy
 
 - Everything is stored locally in `.agent-qa/tasks/` and `.agent-qa/events/`.
-- Agent QA does not send prompts to an external service.
+- Agent QA does not send prompts to an external service during prompt capture.
 - Agent QA does not store assistant responses or full transcripts.
 - Hook scripts do not print prompt text to stdout or logs.
-- `.agent-qa/tasks/` and `.agent-qa/events/` are in `.gitignore`, so private requests are not pushed by accident.
-- Do not commit these folders.
+- `.agent-qa/tasks/`, `.agent-qa/events/`, and `.agent-qa/requirements/` are in `.gitignore`, so private requests are not pushed by accident. `.env` and `.env.*` (except `.env.example`) are also ignored.
+- Do not commit these folders or environment files. Do not put API keys in `.agent-qa/config.json`.
 
 ### Task commands
 
@@ -158,6 +165,203 @@ Omit the prompt argument to read the prompt from standard input. Use `--agent <n
 6. Send another prompt in the same session. It appears as a follow-up.
 7. Start a new session and send a prompt. A new task appears.
 8. Run `agent-qa tasks disable` and send another prompt. No new prompt is saved.
+
+## AI requirement extraction
+
+`agent-qa requirements generate <task-id>` uses an AI provider to turn a captured task into a structured list of testable requirements. Agent QA includes two providers: local Ollama and the Google Gemini API. The extractor reads the original prompt, all follow-up instructions in chronological order, and task information such as the task ID, project name, and coding agent.
+
+The provider returns JSON. Agent QA validates the JSON before it saves anything. It does not save invalid output. It does not modify the task record in `.agent-qa/tasks/`.
+
+### Extraction rules
+
+The extraction prompt tells the model to:
+
+- Never invent requirements that the developer did not request.
+- Separate explicit requirements from inferred requirements.
+- Flag assumptions on every inferred requirement.
+- Break large requests into small, independently testable requirements.
+- Flag vague instructions such as "make the website fast" instead of inventing a target.
+- Record conflicts between the original prompt and follow-up instructions.
+- Keep important constraints and details.
+- Describe what the application must do, not how the agent chose to implement it.
+- Link each requirement to the source prompt or follow-up with a quote.
+
+### Requirement set files
+
+Requirement sets are saved in `.agent-qa/requirements/` as `<task-id>.v<version>.json`. Each new extraction creates a new version. Agent QA never overwrites an earlier version, including an approved version.
+
+Each requirement has:
+
+- `id`: unique requirement ID.
+- `description`: one clear requirement.
+- `source`: `type` (`original-prompt` or `follow-up`), `promptId`, `followUpIndex`, and `quote`.
+- `classification`: `explicit` or `inferred`.
+- `acceptanceCriteria`: what successful completion looks like.
+- `verificationApproach`: how to check it later.
+- `priority`: `high`, `medium`, or `low`.
+- `assumptions`: assumptions for inferred requirements.
+- `ambiguity` and `missingInformation`: unclear details, or `null`.
+
+Each set also has `ambiguities`, `unresolvedQuestions`, and `conflicts`. A new set starts with status `draft`.
+
+Example requirement set:
+
+```json
+{
+  "schemaVersion": 1,
+  "taskId": "task-00000000-0000-0000-0000-000000000000",
+  "version": 1,
+  "project": {
+    "name": "sample-app",
+    "directory": "/path/to/sample-app"
+  },
+  "extractedAt": "2026-12-21T11:00:00.000Z",
+  "provider": {
+    "id": "gemini",
+    "name": "Google Gemini",
+    "model": "gemini-3.5-flash-lite",
+    "endpoint": "https://generativelanguage.googleapis.com/v1beta"
+  },
+  "status": "draft",
+  "approvedAt": null,
+  "requirements": [
+    {
+      "id": "REQ-001",
+      "description": "The login page accepts an email address and a password.",
+      "source": {
+        "type": "original-prompt",
+        "promptId": "prompt-00000000-0000-0000-0000-000000000000",
+        "followUpIndex": null,
+        "quote": "Build a login page with email and password"
+      },
+      "classification": "explicit",
+      "acceptanceCriteria": [
+        "The login form has an email field and a password field."
+      ],
+      "verificationApproach": "Open the login page and check both fields.",
+      "priority": "high",
+      "assumptions": [],
+      "ambiguity": null,
+      "missingInformation": null
+    }
+  ],
+  "ambiguities": [],
+  "unresolvedQuestions": [],
+  "conflicts": []
+}
+```
+
+### Configure Ollama
+
+Agent QA uses the local Ollama HTTP API. It checks `GET /api/tags` before a request and sends the extraction request to `POST /api/chat` with `stream: false` and a JSON schema in `format`. See the official Ollama API documentation at https://docs.ollama.com/api/chat and https://docs.ollama.com/api/tags.
+
+1. Install Ollama from https://ollama.com and start it.
+2. Pull a model that you want to use, for example `ollama pull qwen2.5-coder:7b`.
+3. Configure Agent QA in your project:
+
+```sh
+agent-qa requirements configure --provider ollama --model qwen2.5-coder:7b
+```
+
+Use `--endpoint <url>` to change the Ollama address. The default is `http://localhost:11434`.
+
+Agent QA does not assume that a model is installed. If the model is missing, `generate` stops and shows the installed model names. If Ollama is not running, it shows a clear connection error and saves nothing.
+
+Settings are stored in `.agent-qa/config.json` under `requirementsExtraction`. Other fields in the file are preserved. Do not put credentials in the endpoint URL or in project configuration. The default endpoint is local. If you set a non-local endpoint, Agent QA prints a warning because task prompts will be sent to that server.
+
+### Configure Google Gemini
+
+Agent QA uses Google's official Gemini Interactions API through REST. It sends `GET /v1beta/models/<model>` to check access and the model, then sends `POST /v1beta/interactions` with a JSON schema in `response_format` and `store: false`. Agent QA follows the current official docs at https://ai.google.dev/gemini-api/docs/interactions-overview, https://ai.google.dev/gemini-api/docs/structured-output, and https://ai.google.dev/gemini-api/docs/api-errors.
+
+1. Get an API key from Google AI Studio: https://aistudio.google.com/apikey.
+2. Set the key in your environment. Do not put it in `.agent-qa/config.json` or any project file.
+
+```sh
+export GEMINI_API_KEY="your-api-key"
+```
+
+In PowerShell:
+
+```powershell
+$env:GEMINI_API_KEY = "your-api-key"
+```
+
+Agent QA reads `GEMINI_API_KEY` from the process environment. It does not load `.env` files. The key is never printed and is never saved in project configuration or requirement files.
+
+3. Configure Agent QA in your project:
+
+```sh
+agent-qa requirements configure --provider gemini --model gemini-3.5-flash-lite
+```
+
+The default model is `gemini-3.5-flash-lite`. It is a stable, low-cost model that supports structured outputs. You can select another current model, such as `gemini-helium` or `gemini-3.8-flash`, with `--model`. Model names change over time. Check https://ai.google.dev/gemini-api/docs/models before you change the model.
+
+The default endpoint is `https://generativelanguage.googleapis.com/v1beta`. Use `--endpoint <url>` only for a proxy or test server. The endpoint must start with `http://` or `https://`, must include the API version path, and must not include credentials or a query string.
+
+4. Generate requirements:
+
+```sh
+agent-qa requirements generate <task-id>
+```
+
+`requirements configure` shows whether `GEMINI_API_KEY` is set. It does not print the value. If the key is not set, `configure` still saves the provider settings, and `generate` stops with a clear error. `generate` sends the task prompts and follow-up instructions to Google. Use Gemini only when your task data may be sent to Google. Agent QA sets `store: false` to opt out of server-side storage for the interaction.
+
+Agent QA handles Gemini errors without saving a requirement set: missing or invalid API keys, rate limits (HTTP 429), service outages (HTTP 5xx), network and timeout errors, model not found (HTTP 404), and malformed or invalid AI responses. Error text redacts the API key if it appears in a service message.
+
+Settings are stored in `.agent-qa/config.json` under `requirementsExtraction`. Switching providers keeps the endpoint settings for the other provider, so you can switch between Ollama and Gemini.
+
+### Generate, review, edit, validate, and approve
+
+```sh
+# Extract requirements from a captured task
+agent-qa requirements generate <task-id>
+
+# View the generated set
+agent-qa requirements show <task-id>
+
+# Edit the JSON file directly to fix mistakes
+# File: .agent-qa/requirements/<task-id>.v1.json
+
+# Check the structure after editing
+agent-qa requirements validate <task-id>
+
+# Approve the reviewed set
+agent-qa requirements approve <task-id>
+
+# Check status
+agent-qa requirements status <task-id>
+
+# List all versions
+agent-qa requirements list
+```
+
+A generated set is always `draft`. It is not approved automatically. `approve` validates the set first and refuses to approve an invalid file. Only an approved set can be used by the future verification engine. Regenerating creates a new draft version and keeps all earlier versions, including approved ones. `getLatestApprovedRequirementSet` in `src/requirements/store.js` returns the newest approved set for future stages.
+
+### AI provider architecture
+
+The CLI uses `src/requirements/providers/index.js` to find providers. Ollama is in `src/requirements/providers/ollama.js` and Google Gemini is in `src/requirements/providers/gemini.js`. A provider has `id`, `name`, `check()`, and `generate()`. A provider that needs a key also declares `requiresApiKey`, `apiKeyEnvVar`, `defaultEndpoint`, and `defaultModel`. Keys come from environment variables and are never written to `.agent-qa/config.json`. More providers can be added with `registerProvider()` without changing task storage or the review flow.
+
+### Requirement extraction limitations
+
+- Extraction quality depends on the selected model. Small local models may split or classify requirements poorly.
+- Google Gemini is a cloud service. When it is active, task prompts and follow-up instructions are sent to Google. Ollama runs locally and sends prompts only to the configured Ollama endpoint.
+- Gemini model names and availability can change. If a model is removed, configure a current model from Google's model list.
+- Agent QA reports Gemini rate limits and service errors. It does not retry automatically. Wait and run `generate` again later.
+- The extractor flags vague instructions and conflicts. It does not ask the developer interactive questions or resolve conflicts for you.
+- Review and edit the JSON before approval. Validation checks structure and trace links, not whether the requirements are correct.
+- The verification engine, browser automation, test execution, and automatic task-completion decisions are not implemented yet.
+- Google Antigravity prompt capture still has the `PreInvocation` limitation described above.
+
+### Testing requirement extraction
+
+1. Run `npm run build` and `npm test`. The tests use a mock AI provider, a local mock Ollama HTTP server, and a local mock Gemini HTTP server. They do not need a real Ollama server, a real Gemini API key, or an external API.
+2. In a test project with a captured task, configure a provider:
+   - Ollama: `agent-qa requirements configure --provider ollama --model <model>`
+   - Gemini: set `GEMINI_API_KEY`, then run `agent-qa requirements configure --provider gemini --model gemini-3.5-flash-lite`
+3. Run `agent-qa requirements generate <task-id>`.
+4. Run `agent-qa requirements show <task-id>` and edit the JSON file if needed.
+5. Run `agent-qa requirements validate <task-id>` and `agent-qa requirements approve <task-id>`.
+6. Run `agent-qa requirements generate <task-id>` again. A new draft version appears. The approved version stays unchanged.
 
 ## Integrations
 

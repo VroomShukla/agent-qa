@@ -26,5 +26,14 @@
   "developmentServer": {
     "command": "npm run start",
     "source": "detected"
+  },
+  "requirementsExtraction": {
+    "provider": "gemini",
+    "model": "gemini-3.5-flash-lite",
+    "providers": {
+      "gemini": {
+        "endpoint": "https://generativelanguage.googleapis.com/v1beta"
+      }
+    }
   }
 }

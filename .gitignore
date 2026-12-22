@@ -4,5 +4,9 @@ dist/
 .DS_Store
 Thumbs.db
 npm-debug.log*
+.env
+.env.*
+!.env.example
 .agent-qa/tasks/
 .agent-qa/events/
+.agent-qa/requirements/
