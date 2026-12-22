@@ -4,6 +4,7 @@ import { readTask } from "../tasks/store.js";
 import { orderedFollowUps, sourcePromptFor } from "./context.js";
 import { RequirementsError } from "./errors.js";
 import { getProvider, listProviders } from "./providers/index.js";
+import { isValidScopeImpact } from "./scope.js";
 import {
   REQUIREMENTS_SCHEMA_VERSION,
   REQUIREMENT_SET_STATUS,
@@ -40,6 +41,8 @@ export const EXTRACTION_JSON_SCHEMA = {
           assumptions: { type: "array", items: { type: "string" } },
           ambiguity: { type: "string" },
           missingInformation: { type: "string" },
+          ambiguityImpact: { type: "string", enum: ["", "blocking", "non-blocking"] },
+          missingInformationImpact: { type: "string", enum: ["", "blocking", "non-blocking"] },
         },
         required: [
           "id",
@@ -52,6 +55,8 @@ export const EXTRACTION_JSON_SCHEMA = {
           "assumptions",
           "ambiguity",
           "missingInformation",
+          "ambiguityImpact",
+          "missingInformationImpact",
         ],
       },
     },
@@ -65,8 +70,9 @@ export const EXTRACTION_JSON_SCHEMA = {
           source: RAW_SOURCE_SCHEMA,
           relatedRequirementIds: { type: "array", items: { type: "string" } },
           question: { type: "string" },
+          impact: { type: "string", enum: ["blocking", "non-blocking"] },
         },
-        required: ["id", "description", "source", "relatedRequirementIds", "question"],
+        required: ["id", "description", "source", "relatedRequirementIds", "question", "impact"],
       },
     },
     unresolvedQuestions: {
@@ -78,8 +84,9 @@ export const EXTRACTION_JSON_SCHEMA = {
           question: { type: "string" },
           source: RAW_SOURCE_SCHEMA,
           relatedRequirementIds: { type: "array", items: { type: "string" } },
+          impact: { type: "string", enum: ["blocking", "non-blocking"] },
         },
-        required: ["id", "question", "source", "relatedRequirementIds"],
+        required: ["id", "question", "source", "relatedRequirementIds", "impact"],
       },
     },
     conflicts: {
@@ -93,6 +100,7 @@ export const EXTRACTION_JSON_SCHEMA = {
           followUpSource: RAW_SOURCE_SCHEMA,
           relatedRequirementIds: { type: "array", items: { type: "string" } },
           question: { type: "string" },
+          impact: { type: "string", enum: ["blocking", "non-blocking"] },
         },
         required: [
           "id",
@@ -101,6 +109,7 @@ export const EXTRACTION_JSON_SCHEMA = {
           "followUpSource",
           "relatedRequirementIds",
           "question",
+          "impact",
         ],
       },
     },
@@ -115,14 +124,15 @@ Rules:
 2. Separate explicitly requested requirements from inferred requirements. Mark each requirement as "explicit" or "inferred".
 3. Clearly flag assumptions. Every inferred requirement must include at least one assumption in "assumptions".
 4. Break large requests into small, atomic requirements. Each requirement must describe one specific thing that can be checked independently.
-5. Identify vague instructions that need clarification. Record them in "ambiguities". Do not invent a target that the developer did not give. For example, if the developer says "make the website fast", record an ambiguity. Do not invent a loading-time number.
-6. Identify conflicting instructions between the original prompt and follow-up instructions. Record them in "conflicts". Do not silently pick one side.
+5. Identify vague instructions that need clarification. Record them in "ambiguities" with an "impact". Use "blocking" when the unresolved detail could change required behavior, data, flow, destination, validation requirements, or whether the requested functionality is fulfilled. Use "non-blocking" only for details outside the explicit acceptance criteria, such as styling preferences, optional enhancements, or optional validation rules. When uncertain, use "blocking". Do not invent a target that the developer did not give. For example, if the developer says "make the website fast", record an ambiguity. Do not invent a loading-time number.
+6. Identify conflicting instructions between the original prompt and follow-up instructions. Record them in "conflicts" with an "impact". Use "blocking" unless the conflict is purely cosmetic and cannot change required behavior. When uncertain, use "blocking". Do not silently pick one side.
 7. Preserve important constraints and details from the developer's request.
 8. Do not turn implementation suggestions into requirements unless the developer explicitly requested them. Describe what the application must do, not how the coding agent should build it.
 9. For each requirement, give a clear and testable description, acceptance criteria that describe what success looks like, a suggested verification approach, and a priority of "high", "medium", or "low".
 10. Make each requirement traceable. Copy a short exact quote from the source prompt into "quote". Set followUpIndex to 0 for the original prompt. Set followUpIndex to 1 for follow-up 1, 2 for follow-up 2, and so on.
-11. Use an empty string for "ambiguity" or "missingInformation" when there is none. Use an empty array for "assumptions" on explicit requirements.
-12. Return only one JSON object that matches the given JSON Schema. Do not add extra fields or extra text.`;
+11. Use an empty string for "ambiguity" or "missingInformation" when there is none. Use an empty string for "ambiguityImpact" or "missingInformationImpact" when the matching detail is empty. Classify every non-empty ambiguity or missing information as "blocking" or "non-blocking" with the same materiality rule. Use an empty array for "assumptions" on explicit requirements.
+12. Never mark a scope question "non-blocking" to bypass missing direct evidence. Non-blocking means the detail is outside the explicit acceptance criteria, not that the requirement is assumed to be fulfilled.
+13. Return only one JSON object that matches the given JSON Schema. Do not add extra fields or extra text.`;
 
 export function buildExtractionMessages(task) {
   const followUps = orderedFollowUps(task);
@@ -209,6 +219,10 @@ function cleanNullableText(value) {
   return text ? text : null;
 }
 
+function cleanScopeImpact(value) {
+  return isValidScopeImpact(value) ? value : null;
+}
+
 function enrichRawSource(source, task) {
   const type = source.type;
   const followUpIndex = type === "follow-up" ? Number(source.followUpIndex) : 0;
@@ -236,6 +250,8 @@ function normalizeRawExtraction(raw, task) {
         : [],
       ambiguity: cleanNullableText(requirement.ambiguity),
       missingInformation: cleanNullableText(requirement.missingInformation),
+      ambiguityImpact: cleanScopeImpact(requirement.ambiguityImpact),
+      missingInformationImpact: cleanScopeImpact(requirement.missingInformationImpact),
     })),
     ambiguities: raw.ambiguities.map((item) => ({
       id: cleanText(item.id),
@@ -243,12 +259,14 @@ function normalizeRawExtraction(raw, task) {
       source: enrichRawSource(item.source, task),
       relatedRequirementIds: [...item.relatedRequirementIds],
       question: cleanText(item.question),
+      impact: cleanScopeImpact(item.impact),
     })),
     unresolvedQuestions: raw.unresolvedQuestions.map((item) => ({
       id: cleanText(item.id),
       question: cleanText(item.question),
       source: enrichRawSource(item.source, task),
       relatedRequirementIds: [...item.relatedRequirementIds],
+      impact: cleanScopeImpact(item.impact),
     })),
     conflicts: raw.conflicts.map((item) => ({
       id: cleanText(item.id),
@@ -257,6 +275,7 @@ function normalizeRawExtraction(raw, task) {
       followUpSource: enrichRawSource(item.followUpSource, task),
       relatedRequirementIds: [...item.relatedRequirementIds],
       question: cleanText(item.question),
+      impact: cleanScopeImpact(item.impact),
     })),
   };
 }

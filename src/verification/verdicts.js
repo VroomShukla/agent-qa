@@ -1,3 +1,4 @@
+import { buildRequirementScopeItems, classifyScopeItem, isValidScopeImpact } from "../requirements/scope.js";
 import { VERDICTS, VERIFICATION_METHODS } from "./constants.js";
 import { VerificationError } from "./errors.js";
 
@@ -13,7 +14,85 @@ export function combineCheckOutcomes(checkResults) {
   return "inconclusive";
 }
 
-function overallExplanation(verdict, criteriaResults, unresolved) {
+function inferKindFromText(text) {
+  const value = String(text ?? "").trim().toLowerCase();
+  if (value.startsWith("conflict")) return "conflict";
+  if (value.startsWith("ambiguity")) return "ambiguity";
+  if (value.startsWith("missing information")) return "missing-information";
+  if (value.startsWith("question")) return "question";
+  return "unresolved";
+}
+
+function normalizeScopeItems(planRequirement) {
+  const source =
+    Array.isArray(planRequirement?.unresolvedItems) && planRequirement.unresolvedItems.length > 0
+      ? planRequirement.unresolvedItems
+      : Array.isArray(planRequirement?.unresolved)
+        ? planRequirement.unresolved
+        : [];
+  const items = [];
+  const seen = new Set();
+  for (const raw of source) {
+    if (typeof raw === "string") {
+      const text = raw.trim();
+      if (!text || seen.has(text)) continue;
+      seen.add(text);
+      const kind = inferKindFromText(text);
+      const classified = classifyScopeItem({ text, kind });
+      items.push({
+        text,
+        kind,
+        message: text,
+        impact: classified.impact,
+        material: classified.impact === "blocking",
+        classification: classified.classification,
+        source: null,
+      });
+      continue;
+    }
+    if (!raw || typeof raw !== "object") continue;
+    const text = String(raw.text ?? raw.message ?? "").trim();
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    const kind = typeof raw.kind === "string" && raw.kind.trim() ? raw.kind : inferKindFromText(text);
+    let impact = null;
+    let classification = null;
+    if (isValidScopeImpact(raw.impact)) {
+      impact = raw.impact;
+      classification =
+        raw.classification === "recorded" || raw.classification === "inferred"
+          ? raw.classification
+          : "recorded";
+    } else if (typeof raw.material === "boolean") {
+      impact = raw.material ? "blocking" : "non-blocking";
+      classification =
+        raw.classification === "recorded" || raw.classification === "inferred"
+          ? raw.classification
+          : "recorded";
+    } else {
+      const classified = classifyScopeItem({ text, kind });
+      impact = classified.impact;
+      classification = classified.classification;
+    }
+    items.push({
+      text,
+      kind,
+      message: typeof raw.message === "string" && raw.message.trim() ? raw.message.trim() : text,
+      impact,
+      material: impact === "blocking",
+      classification,
+      source: typeof raw.source === "string" ? raw.source : null,
+      ...(typeof raw.id === "string" && raw.id ? { id: raw.id } : {}),
+    });
+  }
+  return items;
+}
+
+function scopeText(items) {
+  return items.map((item) => item.text).join(" | ");
+}
+
+function overallExplanation(verdict, criteriaResults, scope) {
   const pick = (outcomes) =>
     [...new Set(
       criteriaResults
@@ -21,24 +100,43 @@ function overallExplanation(verdict, criteriaResults, unresolved) {
         .map((result) => result.summary),
     )].join(" ");
 
+  const material = scope?.unresolvedScopeQuestions ?? [];
+  const nonBlocking = scope?.nonBlockingInformation ?? [];
+
   if (verdict === VERDICTS.PASS) {
-    return "Direct file-inspection evidence satisfies every acceptance criterion.";
+    const methods = new Set(criteriaResults.map((result) => result.method));
+    let explanation = "Direct evidence satisfies every acceptance criterion.";
+    if (methods.size === 1 && methods.has(VERIFICATION_METHODS.FILE_INSPECTION)) {
+      explanation = "Direct file-inspection evidence satisfies every acceptance criterion.";
+    } else if (methods.size === 1 && methods.has(VERIFICATION_METHODS.PROJECT_TESTS)) {
+      explanation = "Direct project-test evidence satisfies every acceptance criterion.";
+    }
+    if (nonBlocking.length > 0) {
+      return `${explanation} Non-blocking missing information is recorded separately and does not block these verified acceptance criteria: ${scopeText(nonBlocking)}.`;
+    }
+    return explanation;
   }
   if (verdict === VERDICTS.FAIL) {
     return `Direct evidence contradicts at least one acceptance criterion. ${pick(["fail"])}`.trim();
   }
   if (verdict === VERDICTS.NEEDS_REVIEW) {
     const details = pick(["inconclusive", "manual-review"]);
-    const unresolvedText =
-      Array.isArray(unresolved) && unresolved.length > 0
-        ? ` Unresolved questions: ${unresolved.join(" | ")}`
-        : "";
+    if (scope?.allCriteriaVerified && details.length === 0 && material.length > 0) {
+      return `All acceptance criteria have direct passing evidence. The requirement needs review because material scope questions are unresolved: ${scopeText(material)}.`;
+    }
+    const unresolvedText = material.length > 0 ? ` Unresolved scope questions: ${scopeText(material)}` : "";
     return `Evidence is incomplete or needs human review. ${details}${unresolvedText}`.trim();
   }
-  return `The check was skipped because access or a prerequisite was missing. ${pick(["blocked"])}`.trim();
+  const unresolvedText = material.length > 0 ? ` Unresolved scope questions remain: ${scopeText(material)}` : "";
+  return `The check was skipped because access or a prerequisite was missing. ${pick(["blocked"])}${unresolvedText}`.trim();
 }
 
-export function evaluateRequirement({ requirement, planRequirement, criteriaResults }) {
+export function evaluateRequirement({
+  requirement,
+  planRequirement,
+  criteriaResults,
+  requirementSet = null,
+}) {
   if (!Array.isArray(criteriaResults) || criteriaResults.length === 0) {
     throw new VerificationError(
       `Requirement ${requirement?.id ?? "unknown"} has no criterion results.`,
@@ -72,6 +170,12 @@ export function evaluateRequirement({ requirement, planRequirement, criteriaResu
     );
   }
 
+  const scopeItems = requirementSet
+    ? buildRequirementScopeItems(requirementSet, requirement)
+    : normalizeScopeItems(planRequirement);
+  const materialScopeQuestions = scopeItems.filter((item) => item.material);
+  const nonBlockingInformation = scopeItems.filter((item) => !item.material);
+
   let verdict;
   if (effectiveResults.some((result) => result.effectiveOutcome === "fail")) {
     verdict = VERDICTS.FAIL;
@@ -85,12 +189,33 @@ export function evaluateRequirement({ requirement, planRequirement, criteriaResu
     verdict = VERDICTS.NEEDS_REVIEW;
   }
 
-  const unresolved = Array.isArray(planRequirement?.unresolved) ? planRequirement.unresolved : [];
-  if (verdict === VERDICTS.PASS && unresolved.length > 0) {
+  if (verdict === VERDICTS.PASS && materialScopeQuestions.length > 0) {
     verdict = VERDICTS.NEEDS_REVIEW;
   }
 
-  const explanation = overallExplanation(verdict, effectiveResults, unresolved);
+  const verifiedCriteria = effectiveResults
+    .filter((result) => result.effectiveOutcome === "pass")
+    .map((result) => ({
+      index: result.index,
+      criterion: result.criterion,
+      method: result.method,
+      summary: result.summary,
+    }));
+  const allCriteriaVerified = effectiveResults.every(
+    (result) => result.effectiveOutcome === "pass",
+  );
+  const scope = {
+    criteriaStatus: allCriteriaVerified
+      ? "verified"
+      : verifiedCriteria.length > 0
+        ? "partially-verified"
+        : "not-verified",
+    allCriteriaVerified,
+    verifiedCriteria,
+    unresolvedScopeQuestions: materialScopeQuestions,
+    nonBlockingInformation,
+  };
+  const explanation = overallExplanation(verdict, effectiveResults, scope);
   const reasons = effectiveResults.map((result) => result.summary);
 
   return {
@@ -100,6 +225,7 @@ export function evaluateRequirement({ requirement, planRequirement, criteriaResu
     verdict,
     explanation,
     reasons,
+    scope,
     evidenceIds,
     checkIds,
     criteria: effectiveResults.map((result) => ({

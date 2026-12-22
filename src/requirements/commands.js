@@ -447,8 +447,12 @@ async function runShowCommand({ args, cwd, output }) {
       lines.push("   Assumptions:");
       for (const assumption of requirement.assumptions) lines.push(`     - ${assumption}`);
     }
-    lines.push(`   Ambiguity: ${requirement?.ambiguity ?? "none"}`);
-    lines.push(`   Missing information: ${requirement?.missingInformation ?? "none"}`);
+    const ambiguityImpact = requirement?.ambiguityImpact ? ` [impact: ${requirement.ambiguityImpact}]` : "";
+    const missingImpact = requirement?.missingInformationImpact
+      ? ` [impact: ${requirement.missingInformationImpact}]`
+      : "";
+    lines.push(`   Ambiguity: ${requirement?.ambiguity ?? "none"}${ambiguityImpact}`);
+    lines.push(`   Missing information: ${requirement?.missingInformation ?? "none"}${missingImpact}`);
   });
 
   const ambiguities = Array.isArray(set.ambiguities) ? set.ambiguities : [];

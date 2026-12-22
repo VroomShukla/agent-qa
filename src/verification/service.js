@@ -17,7 +17,8 @@ import {
 import { createEvidenceStore, evidenceDirectory } from "./evidence.js";
 import { VerificationError } from "./errors.js";
 import { getVerificationMethod } from "./methods/index.js";
-import { buildPlan, validatePlan } from "./planner.js";
+import { aggregateRequirementMethod, buildPlan, validatePlan } from "./planner.js";
+import { discoverProjectTests } from "./project-tests/discovery.js";
 import { buildVerificationReport } from "./report.js";
 import {
   RUN_PLAN_FILE,
@@ -87,6 +88,8 @@ export async function createVerificationPlan({
     );
   }
   const snapshot = await loadApprovedRequirementSnapshot({ cwd, taskId });
+  const projectRoot = resolve(cwd);
+  const testDiscovery = await discoverProjectTests({ cwd: projectRoot });
   const runId = newRunId();
   const createdAt = toIso(now);
   const plan = buildPlan({
@@ -95,6 +98,7 @@ export async function createVerificationPlan({
     set: snapshot.set,
     contentHash: snapshot.contentHash,
     generatedAt: createdAt,
+    testDiscovery,
   });
   const planValidation = validatePlan(plan, {
     runId,
@@ -154,6 +158,156 @@ export async function createVerificationPlan({
   }
 }
 
+export async function mapProjectTest({
+  cwd,
+  runId,
+  requirementId,
+  criterionNumber,
+  testId,
+  timeoutMs = null,
+  additionalEnv = [],
+}) {
+  await requireInitialized(cwd);
+  const run = await readVerificationRun(cwd, runId);
+  if (run.status !== VERIFICATION_RUN_STATUS.PLANNED) {
+    throw new VerificationError(
+      `Verification run ${runId} cannot be edited because it is ${run.status}. Only planned runs can be edited. Create a new plan with 'agent-qa verify plan ${run.taskId}'.`,
+      "RUN_NOT_EDITABLE",
+    );
+  }
+
+  let snapshotText;
+  try {
+    snapshotText = await readFile(runSnapshotPath(cwd, runId), "utf8");
+  } catch (error) {
+    throw new VerificationError(
+      `Could not read the requirement snapshot for run ${runId}: ${error.code ?? "read error"}`,
+      "SNAPSHOT_READ_FAILED",
+    );
+  }
+  if (computeRequirementSetHash(snapshotText) !== run.requirementSet.contentHash) {
+    throw new VerificationError(
+      `The requirement snapshot for run ${runId} does not match its recorded hash.`,
+      "SNAPSHOT_HASH_MISMATCH",
+    );
+  }
+  let snapshot;
+  try {
+    snapshot = JSON.parse(snapshotText);
+  } catch {
+    throw new VerificationError("The requirement snapshot is not valid JSON.", "SNAPSHOT_INVALID");
+  }
+
+  const { data: plan } = await readRunPlan(cwd, runId);
+  if (!Array.isArray(plan.requirements)) {
+    throw new VerificationError("The verification plan has no requirements array.", "PLAN_INVALID");
+  }
+  const planRequirement = plan.requirements.find(
+    (entry) => entry?.requirementId === requirementId,
+  );
+  if (!planRequirement) {
+    throw new VerificationError(
+      `Requirement ${requirementId} was not found in the plan for run ${runId}.`,
+      "REQUIREMENT_NOT_IN_PLAN",
+    );
+  }
+  if (
+    !Number.isInteger(criterionNumber) ||
+    criterionNumber < 1 ||
+    criterionNumber > (Array.isArray(planRequirement.criteria) ? planRequirement.criteria.length : 0)
+  ) {
+    throw new VerificationError(
+      `Criterion number must be between 1 and ${Array.isArray(planRequirement.criteria) ? planRequirement.criteria.length : 0} for ${requirementId}.`,
+      "INVALID_CRITERION_NUMBER",
+    );
+  }
+  const criterion = planRequirement.criteria[criterionNumber - 1];
+  const catalog = Array.isArray(plan.testCatalog) ? plan.testCatalog : [];
+  const catalogEntry = catalog.find((entry) => entry?.id === testId);
+  if (!catalogEntry) {
+    throw new VerificationError(
+      `Test ID not found in the plan test catalog: ${testId}. Use 'agent-qa verify discover' or read the plan testCatalog.`,
+      "TEST_NOT_IN_CATALOG",
+    );
+  }
+  if (!Array.isArray(criterion.checks)) criterion.checks = [];
+  if (criterion.method === VERIFICATION_METHODS.PROJECT_TESTS) {
+    if (criterion.checks.some((check) => check?.testId === testId)) {
+      throw new VerificationError(
+        `Test ${testId} is already mapped to ${requirementId} criterion ${criterionNumber}.`,
+        "TEST_ALREADY_MAPPED",
+      );
+    }
+  } else {
+    criterion.checks = [];
+    criterion.method = VERIFICATION_METHODS.PROJECT_TESTS;
+    criterion.reason = `Project test ${testId} was mapped to this criterion by the user.`;
+  }
+
+  if (timeoutMs !== null && timeoutMs !== undefined) {
+    if (!Number.isInteger(timeoutMs)) {
+      throw new VerificationError("Timeout must be an integer in milliseconds.", "INVALID_TIMEOUT");
+    }
+    catalogEntry.command.timeoutMs = timeoutMs;
+  }
+
+  const usedCheckIds = new Set();
+  for (const requirement of plan.requirements) {
+    for (const criterionEntry of Array.isArray(requirement?.criteria) ? requirement.criteria : []) {
+      for (const check of Array.isArray(criterionEntry?.checks) ? criterionEntry.checks : []) {
+        if (typeof check?.id === "string") usedCheckIds.add(check.id);
+      }
+    }
+  }
+  let checkNumber = 1;
+  let checkId = `CHK-${String(checkNumber).padStart(3, "0")}`;
+  while (usedCheckIds.has(checkId)) {
+    checkNumber += 1;
+    checkId = `CHK-${String(checkNumber).padStart(3, "0")}`;
+  }
+  const check = {
+    id: checkId,
+    method: VERIFICATION_METHODS.PROJECT_TESTS,
+    type: "project-test",
+    testId,
+    ...(Array.isArray(additionalEnv) && additionalEnv.length > 0
+      ? { additionalEnv: [...additionalEnv] }
+      : {}),
+  };
+  criterion.checks.push(check);
+
+  const criterionMethods = planRequirement.criteria.map((entry) => entry.method);
+  planRequirement.method = aggregateRequirementMethod(criterionMethods);
+  if (!Array.isArray(planRequirement.unresolved) || planRequirement.unresolved.length === 0) {
+    if (planRequirement.method === VERIFICATION_METHODS.PROJECT_TESTS) {
+      planRequirement.reason = criterionMethods.every(
+        (method) => method === VERIFICATION_METHODS.PROJECT_TESTS,
+      )
+        ? "All acceptance criteria are mapped to explicit project tests."
+        : "Acceptance criteria use explicit project tests and file inspection.";
+    } else if (planRequirement.method === VERIFICATION_METHODS.FILE_INSPECTION) {
+      planRequirement.reason = "All acceptance criteria are explicit static file facts.";
+    } else {
+      planRequirement.reason = "One or more acceptance criteria need manual review.";
+    }
+  }
+
+  const validation = validatePlan(plan, {
+    runId,
+    taskId: run.taskId,
+    snapshot,
+    contentHash: run.requirementSet.contentHash,
+  });
+  if (!validation.valid) {
+    throw new VerificationError(
+      `The edited verification plan is not valid: ${validation.errors.join(" ")}`,
+      "PLAN_INVALID",
+    );
+  }
+  await writeFile(runPlanPath(cwd, runId), serializeJson(plan), "utf8");
+  return { run, plan, requirement: planRequirement, criterion, check, test: catalogEntry };
+}
+
 async function confirmSnapshotApproval(cwd, run, snapshot) {
   let task;
   let current;
@@ -208,6 +362,10 @@ export async function executeVerificationRun({
   cwd,
   runId,
   now = () => new Date(),
+  authorizeTest = null,
+  env = process.env,
+  platform = process.platform,
+  maxOutputBytes = undefined,
 }) {
   await requireInitialized(cwd);
   const run = await readVerificationRun(cwd, runId);
@@ -332,6 +490,76 @@ export async function executeVerificationRun({
         continue;
       }
 
+      if (planCriterion.method === VERIFICATION_METHODS.PROJECT_TESTS) {
+        const projectTests = getVerificationMethod(VERIFICATION_METHODS.PROJECT_TESTS);
+        const checkResults = [];
+        for (const check of planCriterion.checks) {
+          let methodResult;
+          try {
+            methodResult = await projectTests.execute({
+              projectRoot: resolve(cwd),
+              requirement,
+              criterionIndex: planCriterion.index,
+              criterionText,
+              planRequirement,
+              planCriterion,
+              check,
+              plan,
+              authorizeTest,
+              now,
+              env,
+              platform,
+              maxOutputBytes,
+            });
+          } catch (error) {
+            methodResult = {
+              outcome: "inconclusive",
+              kind: "project-test-inconclusive",
+              summary:
+                "The project test could not run because of an unexpected error. The criterion needs review.",
+              data: {
+                requirementId: requirement.id,
+                criterionIndex: planCriterion.index,
+                checkId: check.id,
+                result: "execution-error",
+                error: { code: error?.code ?? "TEST_ERROR" },
+                coverage: {
+                  complete: false,
+                  result: "runner-error",
+                  message: "An unexpected error stopped the project test.",
+                },
+              },
+            };
+          }
+          const stored = await evidenceStore.add({
+            kind: methodResult.kind,
+            method: planCriterion.method,
+            requirementIds: [requirement.id],
+            checkIds: [check.id],
+            criterionIndex: planCriterion.index,
+            summary: methodResult.summary,
+            data: methodResult.data,
+          });
+          checkResults.push({
+            checkId: check.id,
+            outcome: methodResult.outcome,
+            summary: methodResult.summary,
+            evidenceId: stored.item.id,
+          });
+        }
+        const criterionOutcome = combineCheckOutcomes(checkResults);
+        criteriaResults.push({
+          index: planCriterion.index,
+          criterion: criterionText,
+          method: planCriterion.method,
+          outcome: criterionOutcome,
+          summary: checkResults.map((item) => item.summary).join(" "),
+          evidenceIds: checkResults.map((item) => item.evidenceId),
+          checkIds: checkResults.map((item) => item.checkId),
+        });
+        continue;
+      }
+
       const fileInspection = getVerificationMethod(VERIFICATION_METHODS.FILE_INSPECTION);
       const checkResults = [];
       for (const check of planCriterion.checks) {
@@ -384,7 +612,14 @@ export async function executeVerificationRun({
       });
     }
 
-    verdicts.push(evaluateRequirement({ requirement, planRequirement, criteriaResults }));
+    verdicts.push(
+      evaluateRequirement({
+        requirement,
+        planRequirement,
+        criteriaResults,
+        requirementSet: snapshot,
+      }),
+    );
   }
 
   const evidenceIndex = await evidenceStore.writeIndex();

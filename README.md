@@ -67,7 +67,9 @@ The project uses native JavaScript modules and Node's built-in test runner, so t
 - `agent-qa requirements approve <task-id>` approves a reviewed requirement set.
 - `agent-qa requirements status <task-id>` shows the current status.
 - `agent-qa verify plan <task-id>` creates a verification plan from the latest approved requirement set.
-- `agent-qa verify run <run-id>` validates and runs a planned verification.
+- `agent-qa verify discover [--json]` lists project test scripts and test files without running them.
+- `agent-qa verify map <run-id> <requirement-id> <criterion-number> <test-id>` maps a discovered test to one acceptance criterion.
+- `agent-qa verify run <run-id>` validates and runs a planned verification. Project test commands need explicit permission.
 - `agent-qa verify show <run-id>` shows the plan, verdicts, and evidence references.
 
 ## Original task capture
@@ -184,6 +186,7 @@ The extraction prompt tells the model to:
 - Flag assumptions on every inferred requirement.
 - Break large requests into small, independently testable requirements.
 - Flag vague instructions such as "make the website fast" instead of inventing a target.
+- Classify each ambiguity, missing detail, unresolved question, and conflict as `blocking` or `non-blocking`. Material scope questions use `blocking`. Clear styling details and optional rules may use `non-blocking`. When uncertain, use `blocking`.
 - Record conflicts between the original prompt and follow-up instructions.
 - Keep important constraints and details.
 - Describe what the application must do, not how the agent chose to implement it.
@@ -204,8 +207,11 @@ Each requirement has:
 - `priority`: `high`, `medium`, or `low`.
 - `assumptions`: assumptions for inferred requirements.
 - `ambiguity` and `missingInformation`: unclear details, or `null`.
+- `ambiguityImpact` and `missingInformationImpact`: optional `"blocking"` or `"non-blocking"` classification for those details, or `null`.
 
-Each set also has `ambiguities`, `unresolvedQuestions`, and `conflicts`. A new set starts with status `draft`.
+Each set also has `ambiguities`, `unresolvedQuestions`, and `conflicts`. Each item can have an optional `impact` value of `"blocking"` or `"non-blocking"`. A new set starts with status `draft`.
+
+A `blocking` scope item can change required behavior, data, flow, a destination, validation requirements, or whether the requested functionality is fulfilled. A `non-blocking` item is outside the explicit acceptance criteria, such as styling preference, an optional enhancement, or an optional validation rule. Older sets without impact values remain valid. The planner and verdict engine classify missing impact values conservatively from the recorded text. Conflicts and unclear scope items stay `blocking` unless a recorded impact says they are `non-blocking`.
 
 Example requirement set:
 
@@ -245,7 +251,9 @@ Example requirement set:
       "priority": "high",
       "assumptions": [],
       "ambiguity": null,
-      "missingInformation": null
+      "missingInformation": null,
+      "ambiguityImpact": null,
+      "missingInformationImpact": null
     }
   ],
   "ambiguities": [],
@@ -354,7 +362,7 @@ The CLI uses `src/requirements/providers/index.js` to find providers. Ollama is 
 - Agent QA reports Gemini rate limits and service errors. It does not retry automatically. Wait and run `generate` again later.
 - The extractor flags vague instructions and conflicts. It does not ask the developer interactive questions or resolve conflicts for you.
 - Review and edit the JSON before approval. Validation checks structure and trace links, not whether the requirements are correct.
-- The verification engine currently supports only read-only file inspection and manual review. Project tests, browser automation, project commands, and automatic task-completion decisions are not implemented yet.
+- The verification engine supports read-only file inspection, manual review, and explicitly mapped project tests. Browser automation, arbitrary project commands, and automatic task-completion decisions are not implemented yet.
 - Google Antigravity prompt capture still has the `PreInvocation` limitation described above.
 
 ### Testing requirement extraction
@@ -401,14 +409,16 @@ If the approved set changes after a plan is made, `verify run` refuses to execut
 
 ### How methods are assigned
 
-The planner uses clear rules. It does not use an AI model. It reads the approved acceptance criteria and assigns a method to each criterion. The requirement method is `file-inspection` only when every criterion uses file inspection. Otherwise it is `manual-review`.
+The planner uses clear rules. It does not use an AI model. It reads the approved acceptance criteria and assigns a method to each criterion. The requirement method is `file-inspection` only when every criterion uses file inspection. Otherwise it is `manual-review` unless the user maps project tests.
 
 File inspection is assigned only to explicit static file facts in these forms:
 
     The file `README.md` exists.
     The file `config.js` contains "apiKey".
 
-Quotes or backticks can name the path and the exact text. The path is relative to the project folder. Other criteria get manual review. This includes runtime behavior, UI behavior, unclear wording, and criteria that contain unresolved ambiguity, unresolved questions, conflicts, or missing information. The planner does not resolve ambiguity with an assumption.
+Quotes or backticks can name the path and the exact text. The path is relative to the project folder. Other criteria get manual review. This includes runtime behavior, UI behavior, and unclear wording.
+
+Criteria also get manual review when the requirement has material unresolved scope questions: blocking ambiguities, unresolved questions, conflicts, or missing information that can change required behavior. The planner does not resolve material ambiguity with an assumption. Non-blocking missing information, such as unspecified styling or optional validation rules, is recorded in the plan separately and does not force manual review.
 
 ### Edit and validate a plan
 
@@ -418,14 +428,14 @@ The `run` command validates the plan before it writes evidence or verdicts. An i
 
 ### Verdicts
 
-- `PASS`: direct file-inspection evidence satisfies every acceptance criterion. A file that exists does not prove runtime behavior.
+- `PASS`: direct evidence satisfies every acceptance criterion, and no material unresolved scope question remains. Non-blocking missing information does not prevent PASS when all explicit acceptance criteria have direct passing evidence. A file that exists does not prove runtime behavior.
 - `FAIL`: direct evidence contradicts at least one acceptance criterion, such as a required file or required text that is missing.
-- `NEEDS REVIEW`: evidence is incomplete, ambiguous, inconclusive, or from manual review. Manual review never produces PASS.
+- `NEEDS REVIEW`: evidence is incomplete, ambiguous, inconclusive, or from manual review. Manual review never produces PASS. A requirement also gets NEEDS REVIEW when all acceptance criteria pass but a material unresolved ambiguity, conflict, or scope question remains.
 - `NOT TESTED`: a check was skipped or blocked, such as access to a secret file. The reason is recorded as evidence.
 
 The overall result uses this order: any FAIL gives FAIL. Otherwise, any NEEDS REVIEW gives NEEDS REVIEW. Otherwise, any NOT TESTED gives NOT TESTED. The result is PASS only when every approved requirement passes.
 
-Every verdict references at least one evidence item. A blocked check, a failed check, and an inconclusive check stay separate.
+Every verdict references at least one evidence item. A blocked check, a failed check, and an inconclusive check stay separate. Passing criteria keep their `pass` outcome when an unrelated scope question remains open. A passing criterion is not described as failed or unverified. Reports show verified acceptance criteria separately from material unresolved scope questions and non-blocking missing information.
 
 ### File inspection safety
 
@@ -470,6 +480,118 @@ The evidence index stores each evidence file name, size, and SHA-256 hash. `veri
 6. Run `agent-qa verify show <run-id>`.
 7. Open the JSON and Markdown reports in `.agent-qa/reports/`.
 
+## Project test execution (Stage 6.2)
+
+Stage 6.2 adds a `project-tests` verification method. Agent QA can discover project tests and use explicitly mapped test results as evidence. It never maps a general test suite to every requirement. It never runs a test command without explicit permission for that check in the current run.
+
+### Discover tests (read-only)
+
+Run from the initialized project folder:
+
+```sh
+agent-qa verify discover
+agent-qa verify discover --json
+```
+
+Discovery checks Node.js projects and detects npm, pnpm, yarn, and bun. It lists test-named package scripts such as `test` and `test:unit`, relevant test files, and the exact command candidates. Discovery does not run any command. It reads `package.json`, lockfiles, and test file names only.
+
+Node test files with `.js`, `.mjs`, or `.cjs` extensions can run directly with Node's built-in test runner. Test files with other extensions, such as TypeScript, are listed as not directly runnable and can be used through a project test script.
+
+### Plan and map tests
+
+`agent-qa verify plan <task-id>` includes a `testCatalog` in `plan.json`. Each candidate has an ID such as `TEST-0001`, the exact executable, arguments, working directory, and timeout. Criteria still start as file inspection or manual review. The planner does not assign project tests automatically.
+
+To map one discovered test to one acceptance criterion:
+
+```sh
+agent-qa verify map <run-id> <requirement-id> <criterion-number> <test-id>
+```
+
+Criterion numbers start at 1. A criterion can have more than one mapped test check. You can also map tests by editing `plan.json` yourself. Set the criterion to `method: "project-tests"` and add a check that references a `testCatalog` entry:
+
+```json
+{
+  "id": "CHK-001",
+  "method": "project-tests",
+  "type": "project-test",
+  "testId": "TEST-0001"
+}
+```
+
+The plan stays editable before execution. `agent-qa verify show <run-id>` prints the catalog and each mapped check with its executable, arguments, working directory, and timeout. `verify map` accepts `--timeout <ms>` and repeatable `--env <NAME>` options. A timeout must be from 1000 to 600000 ms.
+
+Plan validation accepts only safe catalog entries:
+
+- Direct Node tests must use the current Node.js executable and the exact arguments `--test`, `--test-reporter=tap`, and one safe relative `.js`, `.mjs`, or `.cjs` test file.
+- Package scripts must be safe, test-named scripts from `package.json`. `npm` runs use `run <script> --ignore-scripts` so `pre` and `post` hooks do not run. Other package managers use `run <script>`.
+- The working directory must be `.` (the initialized project directory).
+- Unknown test IDs, arbitrary executables, arbitrary arguments, unsafe paths, unknown methods, a missing plan requirement, or an invalid timeout make the plan invalid. An invalid plan writes no evidence, verdicts, or reports.
+
+### Permission and execution
+
+Before each project test command, `verify run` shows the test, criterion, exact executable and arguments, working directory, timeout, and any additional environment names. It asks for permission. Only `y` or `yes` grants permission. A denial records a blocked check and gives the requirement `NOT TESTED`. No test process is started.
+
+For automation, `--allow-test <check-id>` grants permission for one specific check in that command. Repeat the option for more checks. Permission is not saved to project configuration, the plan, or earlier runs. Each new verification run needs permission again.
+
+Execution rules:
+
+- Commands run only from the initialized project directory.
+- Direct Node tests and package managers on macOS/Linux use `shell: false`. On Windows, `.cmd` package manager shims need `cmd.exe /d /s /c`; Agent QA uses `ComSpec` and validates every argument before that wrapper.
+- Agent QA does not run package installs, builds, or unrelated commands. It discovers test-named scripts only. The npm wrapper skips lifecycle hooks, and pnpm/yarn/bun scripts with `pre` or `post` hooks are not offered.
+- Default timeouts are 60 seconds for direct Node test files and 120 seconds for package scripts. A timeout or an output limit of 512 KiB per stream stops the process tree. On Windows this uses `taskkill /T /F`; on macOS/Linux it signals the process group.
+- A stopped, crashed, or timed-out process never becomes `FAIL` by itself. It becomes `NEEDS REVIEW` unless a prerequisite is missing or permission is denied, which gives `NOT TESTED`.
+- Project-test evidence is saved inside the existing ignored `.agent-qa/evidence/<run-id>/` and `.agent-qa/reports/` folders.
+
+### Environment and privacy
+
+Test processes do not inherit the full environment. Agent QA passes only basic variables needed to run commands, such as `PATH`, `HOME`, `USERPROFILE`, `TEMP`, `TMP`, `SystemRoot`, `ComSpec`, `PATHEXT`, locale, timezone, and `NODE_ENV` when present. API keys, tokens, passwords, and other secret-looking variables are not passed.
+
+To pass one additional parent environment variable, add it with `--env <NAME>` on `verify map` or in the check's `additionalEnv` array in `plan.json`. The variable name is shown in the permission prompt. Its value is never written to the plan, evidence, or reports. Configuring `--env` alone does not skip the permission prompt.
+
+Captured standard output, standard error, and test names are redacted for common secret patterns and for secret values from the parent environment and approved additional variables. Values of approved additional variables are also redacted from captured output.
+
+### Test evidence and verdicts
+
+Each project-test evidence file records:
+
+- The plan command: executable, resolved executable, arguments, working directory, and timeout.
+- Permission decision: whether permission was requested, granted or denied, and how it was granted.
+- Execution details: start and completion times, duration, exit code, signal, timeout flag, output-limit flag, spawn error, and whether the process tree was stopped.
+- Redacted standard output and standard error, with truncation flags.
+- Parsed individual test names and results when the output is TAP or Node's default spec reporter.
+- Requirement-level coverage information for the mapped criterion.
+
+The verdict rules are conservative:
+
+- `PASS`: the mapped test scope reported passing tests, with no failures, skips, todos, or cancellations, and the requirement has no material unresolved scope question. Exit code 0 alone is not enough. An empty test file, a test-free file, or an output with no parsed test results gives `NEEDS REVIEW`. Non-blocking missing information, such as unspecified styling or optional validation rules, does not block PASS when all explicit criteria are verified.
+- `FAIL`: a mapped test reported a failing individual test assertion. A nonzero exit from a script with no failing test result, a test file crash, a timeout, or an output limit gives `NEEDS REVIEW` instead.
+- `NEEDS REVIEW`: test results are incomplete, skipped, ambiguous, unparsed, timed out, crashed, or not mapped to the requirement. A material unresolved ambiguity, conflict, or scope question also gives `NEEDS REVIEW` even when all mapped tests pass. Unmapped requirements never get `PASS` from a successful suite.
+- `NOT TESTED`: permission was denied, a test file or package script is missing, lifecycle hooks are unsafe, the package manager is missing, or another prerequisite blocks execution.
+
+The existing centralized verdict engine applies the same overall precedence: `FAIL` first, then `NEEDS REVIEW`, then `NOT TESTED`, and `PASS` only when every requirement passes. Every verdict still needs at least one evidence item.
+
+The JSON and Markdown reports include a `## Project test evidence` section with commands, permission decisions, execution details, individual test results, requirement-level coverage, and redacted captured output. The existing completed-run protection still refuses to run or overwrite a completed run.
+
+### Project test limitations
+
+- Automatic result parsing supports TAP and Node's default spec reporter. Other runners such as Jest or Vitest can run as package scripts, but their output is reported as unsupported and mapped criteria get `NEEDS REVIEW` until a parser is added in `src/verification/project-tests/results.js`.
+- Direct test files are limited to JavaScript files that Node's built-in test runner can run. TypeScript and other runtimes need a package test script.
+- Package scripts run in the initialized project root only. Monorepo packages and alternative working directories are not supported in Stage 6.2.
+- Commands execute project code with the operating system permissions of the Agent QA process. This is not a security sandbox.
+- Test execution depends on the package manager being installed on `PATH`. Package scripts with unsafe lifecycle hooks for pnpm, yarn, or bun are refused rather than run with hooks.
+- Test coverage depends on the user's explicit mapping. A passing test does not prove unrelated requirements.
+- This stage does not start development servers or run browser automation.
+
+### Testing project tests
+
+1. Run `npm run build` and `npm test`.
+2. In a test project with an approved requirement set, run `agent-qa verify discover`.
+3. Run `agent-qa verify plan <task-id>` and note the run ID.
+4. Run `agent-qa verify map <run-id> <requirement-id> <criterion-number> <test-id>`.
+5. Run `agent-qa verify show <run-id>` to review the exact command and timeout.
+6. Run `agent-qa verify run <run-id>` and approve each test command when prompted. Or use `--allow-test <check-id>` for a specific check.
+7. Run `agent-qa verify show <run-id>` and open the JSON and Markdown reports.
+
 ## Integrations
 
 Agent QA has one adapter for each supported coding agent: Claude Code, OpenAI Codex, Cursor, Gemini CLI, and Google Antigravity. `agent-qa init` saves the selected coding agent in `.agent-qa/config.json`. The CLI uses that saved agent when `[agent]` is omitted. Custom or unknown agents are accepted; the CLI reports that no dedicated integration exists.
@@ -512,4 +634,4 @@ This integration is automatic after workspace trust. Antigravity blocks workspac
 
 Run `agent-qa integrations status` to check the installation and working state. Run `agent-qa integrations remove` to remove the Agent QA hook and script.
 
-Stage 6.1 verifies only static file facts and manual review. Project tests and browser verification are not implemented yet.
+Stage 6.2 adds explicitly mapped project tests with per-check permission, safe command execution, redaction, and report coverage. Browser verification is not implemented yet.

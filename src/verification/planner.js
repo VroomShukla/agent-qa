@@ -1,5 +1,35 @@
+import { buildRequirementScopeItems } from "../requirements/scope.js";
 import { VERIFICATION_METHODS, VERIFICATION_SCHEMA_VERSION } from "./constants.js";
 import { validateRelativeProjectPath } from "./methods/file-inspection.js";
+import {
+  isValidEnvironmentVariableName,
+  MAX_ADDITIONAL_ENV_VARS,
+  validateTestCatalogEntry,
+} from "./project-tests/discovery.js";
+
+const ALLOWED_METHODS = new Set(Object.values(VERIFICATION_METHODS));
+
+export function aggregateRequirementMethod(criterionMethods) {
+  if (!Array.isArray(criterionMethods) || criterionMethods.length === 0) {
+    return VERIFICATION_METHODS.MANUAL_REVIEW;
+  }
+  if (criterionMethods.every((method) => method === VERIFICATION_METHODS.FILE_INSPECTION)) {
+    return VERIFICATION_METHODS.FILE_INSPECTION;
+  }
+  if (criterionMethods.every((method) => method === VERIFICATION_METHODS.PROJECT_TESTS)) {
+    return VERIFICATION_METHODS.PROJECT_TESTS;
+  }
+  if (criterionMethods.every((method) => method === VERIFICATION_METHODS.MANUAL_REVIEW)) {
+    return VERIFICATION_METHODS.MANUAL_REVIEW;
+  }
+  if (criterionMethods.includes(VERIFICATION_METHODS.MANUAL_REVIEW)) {
+    return VERIFICATION_METHODS.MANUAL_REVIEW;
+  }
+  if (criterionMethods.includes(VERIFICATION_METHODS.PROJECT_TESTS)) {
+    return VERIFICATION_METHODS.PROJECT_TESTS;
+  }
+  return VERIFICATION_METHODS.MANUAL_REVIEW;
+}
 
 const PATH_QUOTED = "`([^`\\r\\n]+)`|\"([^\"\\r\\n]+)\"|'([^'\\r\\n]+)'";
 const PATH_BARE =
@@ -71,31 +101,6 @@ export function classifyCriterion(criterionText) {
   };
 }
 
-function unresolvedForRequirement(set, requirement) {
-  const unresolved = [];
-  if (isNonEmptyString(requirement.ambiguity)) {
-    unresolved.push(`Ambiguity: ${requirement.ambiguity.trim()}`);
-  }
-  if (isNonEmptyString(requirement.missingInformation)) {
-    unresolved.push(`Missing information: ${requirement.missingInformation.trim()}`);
-  }
-  for (const item of Array.isArray(set.ambiguities) ? set.ambiguities : []) {
-    if (Array.isArray(item?.relatedRequirementIds) && item.relatedRequirementIds.includes(requirement.id)) {
-      unresolved.push(`${item.id ?? "Ambiguity"}: ${item.question ?? item.description ?? "Unresolved ambiguity"}`);
-    }
-  }
-  for (const item of Array.isArray(set.unresolvedQuestions) ? set.unresolvedQuestions : []) {
-    if (Array.isArray(item?.relatedRequirementIds) && item.relatedRequirementIds.includes(requirement.id)) {
-      unresolved.push(`${item.id ?? "Question"}: ${item.question ?? "Unresolved question"}`);
-    }
-  }
-  for (const item of Array.isArray(set.conflicts) ? set.conflicts : []) {
-    if (Array.isArray(item?.relatedRequirementIds) && item.relatedRequirementIds.includes(requirement.id)) {
-      unresolved.push(`${item.id ?? "Conflict"}: ${item.question ?? item.description ?? "Unresolved conflict"}`);
-    }
-  }
-  return [...new Set(unresolved)];
-}
 
 export function buildPlan({
   runId,
@@ -103,17 +108,29 @@ export function buildPlan({
   set,
   contentHash,
   generatedAt = new Date().toISOString(),
+  testDiscovery = null,
 }) {
   let checkCounter = 0;
+  const testCatalog = Array.isArray(testDiscovery?.candidates)
+    ? testDiscovery.candidates.map((candidate) => ({
+        ...candidate,
+        command: {
+          ...candidate.command,
+          args: [...candidate.command.args],
+        },
+      }))
+    : [];
   const requirements = set.requirements.map((requirement) => {
-    const unresolved = unresolvedForRequirement(set, requirement);
+    const unresolvedItems = buildRequirementScopeItems(set, requirement);
+    const unresolved = unresolvedItems.map((item) => item.text);
+    const blockingUnresolved = unresolvedItems.filter((item) => item.material);
     const criteria = requirement.acceptanceCriteria.map((criterionText, index) => {
-      if (unresolved.length > 0) {
+      if (blockingUnresolved.length > 0) {
         return {
           index,
           criterion: criterionText,
           method: VERIFICATION_METHODS.MANUAL_REVIEW,
-          reason: `Unresolved ambiguity or missing information must not become an assumption: ${unresolved.join(" | ")}`,
+          reason: `Unresolved ambiguity or missing information must not become an assumption: ${blockingUnresolved.map((item) => item.text).join(" | ")}`,
           checks: [],
         };
       }
@@ -145,25 +162,27 @@ export function buildPlan({
       };
     });
 
-    const allFileInspection =
-      criteria.length > 0 &&
-      criteria.every((criterion) => criterion.method === VERIFICATION_METHODS.FILE_INSPECTION);
+    const method = aggregateRequirementMethod(criteria.map((criterion) => criterion.method));
+    const reason =
+      blockingUnresolved.length > 0
+        ? "Manual review is required because the requirement has material unresolved ambiguity or missing information."
+        : method === VERIFICATION_METHODS.FILE_INSPECTION
+          ? "All acceptance criteria are explicit static file facts."
+          : method === VERIFICATION_METHODS.PROJECT_TESTS
+            ? criteria.every((criterion) => criterion.method === VERIFICATION_METHODS.PROJECT_TESTS)
+              ? "All acceptance criteria are mapped to explicit project tests."
+              : "Acceptance criteria use explicit project tests and file inspection."
+            : "One or more acceptance criteria need manual review.";
     return {
       requirementId: requirement.id,
       description: requirement.description,
       classification: requirement.classification,
       priority: requirement.priority,
       verificationApproach: requirement.verificationApproach,
-      method: allFileInspection
-        ? VERIFICATION_METHODS.FILE_INSPECTION
-        : VERIFICATION_METHODS.MANUAL_REVIEW,
-      reason:
-        unresolved.length > 0
-          ? "Manual review is required because the requirement has unresolved ambiguity or missing information."
-          : allFileInspection
-            ? "All acceptance criteria are explicit static file facts."
-            : "One or more acceptance criteria need manual review.",
+      method,
+      reason,
       unresolved,
+      unresolvedItems,
       criteria,
     };
   });
@@ -175,12 +194,24 @@ export function buildPlan({
     requirementSetVersion: set.version,
     requirementSetHash: contentHash,
     generatedAt,
-    planner: "deterministic-file-and-manual-v1",
+    planner: "deterministic-file-manual-project-tests-v2",
+    testDiscovery: {
+      readOnly: true,
+      discoveredAt: generatedAt,
+      packageManager: testDiscovery?.packageManager ?? null,
+      scripts: Array.isArray(testDiscovery?.scripts) ? testDiscovery.scripts : [],
+      testFiles: Array.isArray(testDiscovery?.testFiles) ? testDiscovery.testFiles : [],
+      warnings: Array.isArray(testDiscovery?.warnings) ? testDiscovery.warnings : [],
+    },
+    testCatalog,
     requirements,
   };
 }
 
-export function validatePlan(plan, { runId, taskId, snapshot, contentHash }) {
+export function validatePlan(
+  plan,
+  { runId, taskId, snapshot, contentHash, processExecutable = process.execPath },
+) {
   const errors = [];
   if (!isPlainObject(plan)) {
     return { valid: false, errors: ["Plan must be a JSON object."] };
@@ -198,6 +229,31 @@ export function validatePlan(plan, { runId, taskId, snapshot, contentHash }) {
   }
   if (!isNonEmptyString(plan.generatedAt) || !Number.isFinite(Date.parse(plan.generatedAt))) {
     errors.push("generatedAt must be an ISO timestamp string.");
+  }
+
+  const catalogById = new Map();
+  if (plan.testCatalog !== undefined) {
+    if (!Array.isArray(plan.testCatalog)) {
+      errors.push("testCatalog must be an array.");
+    } else {
+      plan.testCatalog.forEach((entry, index) => {
+        const entryPath = `testCatalog[${index}]`;
+        const entryErrors = validateTestCatalogEntry(entry, { processExecutable });
+        for (const entryError of entryErrors) {
+          errors.push(`${entryPath}: ${entryError}`);
+        }
+        if (entry && typeof entry.id === "string") {
+          if (catalogById.has(entry.id)) {
+            errors.push(`${entryPath}.id is duplicated: ${entry.id}.`);
+          } else {
+            catalogById.set(entry.id, entry);
+          }
+        }
+      });
+    }
+  }
+  if (plan.testDiscovery !== undefined && !isPlainObject(plan.testDiscovery)) {
+    errors.push("testDiscovery must be an object when present.");
   }
 
   const snapshotRequirements = new Map(
@@ -237,8 +293,8 @@ export function validatePlan(plan, { runId, taskId, snapshot, contentHash }) {
     if (planRequirement.description !== sourceRequirement.description) {
       errors.push(`${path}.description must match the approved requirement. Edit the requirement set and approve it again to change requirement text.`);
     }
-    if (planRequirement.method !== VERIFICATION_METHODS.FILE_INSPECTION && planRequirement.method !== VERIFICATION_METHODS.MANUAL_REVIEW) {
-      errors.push(`${path}.method must be "file-inspection" or "manual-review".`);
+    if (!ALLOWED_METHODS.has(planRequirement.method)) {
+      errors.push(`${path}.method must be "file-inspection", "manual-review", or "project-tests".`);
     }
     if (!isNonEmptyString(planRequirement.reason)) {
       errors.push(`${path}.reason must be a non-empty string.`);
@@ -264,8 +320,8 @@ export function validatePlan(plan, { runId, taskId, snapshot, contentHash }) {
       if (planCriterion.criterion !== sourceRequirement.acceptanceCriteria[criterionIndex]) {
         errors.push(`${criterionPath}.criterion must match the approved acceptance criterion.`);
       }
-      if (planCriterion.method !== VERIFICATION_METHODS.FILE_INSPECTION && planCriterion.method !== VERIFICATION_METHODS.MANUAL_REVIEW) {
-        errors.push(`${criterionPath}.method must be "file-inspection" or "manual-review".`);
+      if (!ALLOWED_METHODS.has(planCriterion.method)) {
+        errors.push(`${criterionPath}.method must be "file-inspection", "manual-review", or "project-tests".`);
         return;
       }
       criterionMethods.push(planCriterion.method);
@@ -281,6 +337,59 @@ export function validatePlan(plan, { runId, taskId, snapshot, contentHash }) {
         if (planCriterion.checks.length !== 0) {
           errors.push(`${criterionPath}.checks must be empty for manual-review.`);
         }
+        return;
+      }
+
+      if (planCriterion.method === VERIFICATION_METHODS.PROJECT_TESTS) {
+        if (planCriterion.checks.length === 0) {
+          errors.push(`${criterionPath}.checks must contain at least one project-test check.`);
+        }
+        planCriterion.checks.forEach((check, checkIndex) => {
+          const checkPath = `${criterionPath}.checks[${checkIndex}]`;
+          if (!isPlainObject(check)) {
+            errors.push(`${checkPath} must be an object.`);
+            return;
+          }
+          if (!isNonEmptyString(check.id) || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(check.id)) {
+            errors.push(`${checkPath}.id must contain only letters, numbers, dots, underscores, or hyphens.`);
+          } else if (seenCheckIds.has(check.id)) {
+            errors.push(`${checkPath}.id is duplicated: ${check.id}.`);
+          } else {
+            seenCheckIds.add(check.id);
+          }
+          if (check.method !== VERIFICATION_METHODS.PROJECT_TESTS) {
+            errors.push(`${checkPath}.method must be "${VERIFICATION_METHODS.PROJECT_TESTS}".`);
+          }
+          if (check.type !== "project-test") {
+            errors.push(`${checkPath}.type must be "project-test".`);
+          }
+          if (!isNonEmptyString(check.testId)) {
+            errors.push(`${checkPath}.testId must be a non-empty string.`);
+          } else if (!catalogById.has(check.testId)) {
+            errors.push(`${checkPath}.testId must reference an entry in testCatalog: ${check.testId}.`);
+          }
+          if (check.additionalEnv !== undefined) {
+            if (!Array.isArray(check.additionalEnv)) {
+              errors.push(`${checkPath}.additionalEnv must be an array of environment variable names.`);
+            } else {
+              if (check.additionalEnv.length > MAX_ADDITIONAL_ENV_VARS) {
+                errors.push(`${checkPath}.additionalEnv must contain ${MAX_ADDITIONAL_ENV_VARS} names or fewer.`);
+              }
+              const seenEnvNames = new Set();
+              check.additionalEnv.forEach((envName, envIndex) => {
+                if (!isValidEnvironmentVariableName(envName)) {
+                  errors.push(
+                    `${checkPath}.additionalEnv[${envIndex}] must be a valid environment variable name.`,
+                  );
+                } else if (seenEnvNames.has(envName.toLowerCase())) {
+                  errors.push(`${checkPath}.additionalEnv[${envIndex}] is duplicated: ${envName}.`);
+                } else {
+                  seenEnvNames.add(envName.toLowerCase());
+                }
+              });
+            }
+          }
+        });
         return;
       }
 
@@ -329,11 +438,7 @@ export function validatePlan(plan, { runId, taskId, snapshot, contentHash }) {
     });
 
     if (planRequirement.criteria.length === sourceRequirement.acceptanceCriteria.length) {
-      const expectedMethod =
-        criterionMethods.length === sourceRequirement.acceptanceCriteria.length &&
-        criterionMethods.every((method) => method === VERIFICATION_METHODS.FILE_INSPECTION)
-          ? VERIFICATION_METHODS.FILE_INSPECTION
-          : VERIFICATION_METHODS.MANUAL_REVIEW;
+      const expectedMethod = aggregateRequirementMethod(criterionMethods);
       if (planRequirement.method !== expectedMethod) {
         errors.push(`${path}.method must be "${expectedMethod}" for the assigned criterion methods.`);
       }

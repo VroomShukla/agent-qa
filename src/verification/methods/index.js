@@ -1,10 +1,12 @@
 import { VERIFICATION_METHODS } from "../constants.js";
 import { fileInspectionMethod } from "./file-inspection.js";
 import { manualReviewMethod } from "./manual-review.js";
+import { projectTestsMethod } from "./project-tests.js";
 
 const methods = new Map([
   [fileInspectionMethod.id, fileInspectionMethod],
   [manualReviewMethod.id, manualReviewMethod],
+  [projectTestsMethod.id, projectTestsMethod],
 ]);
 
 export function registerVerificationMethod(method) {
@@ -26,5 +28,9 @@ export function listVerificationMethods() {
 }
 
 export function supportedMethodIds() {
-  return [VERIFICATION_METHODS.FILE_INSPECTION, VERIFICATION_METHODS.MANUAL_REVIEW];
+  return [
+    VERIFICATION_METHODS.FILE_INSPECTION,
+    VERIFICATION_METHODS.MANUAL_REVIEW,
+    VERIFICATION_METHODS.PROJECT_TESTS,
+  ];
 }

@@ -1,4 +1,5 @@
 import { orderedFollowUps } from "./context.js";
+import { isValidScopeImpact } from "./scope.js";
 
 const SOURCE_TYPES = new Set(["original-prompt", "follow-up"]);
 const CLASSIFICATIONS = new Set(["explicit", "inferred"]);
@@ -133,6 +134,13 @@ function validateRequirement(requirement, index, errors, context) {
       }
     }
   }
+  for (const impactKey of ["ambiguityImpact", "missingInformationImpact"]) {
+    const impact = requirement[impactKey];
+    if (impact === "" && context.raw) continue;
+    if (impact !== undefined && impact !== null && !isValidScopeImpact(impact)) {
+      errors.push(`${path}.${impactKey} must be "blocking", "non-blocking", or null.`);
+    }
+  }
   return isNonEmptyString(requirement.id) ? requirement.id : null;
 }
 
@@ -165,6 +173,14 @@ function validateTraceItems(items, key, errors, context, requirementIds) {
       errors.push(`${path}.description must be a non-empty string.`);
     }
     if (!isNonEmptyString(item.question)) errors.push(`${path}.question must be a non-empty string.`);
+    if (
+      item.impact !== undefined &&
+      item.impact !== null &&
+      !isValidScopeImpact(item.impact) &&
+      !(context.raw && item.impact === "")
+    ) {
+      errors.push(`${path}.impact must be "blocking", "non-blocking", or null.`);
+    }
     validateSource(item.source, `${path}.source`, errors, context);
     validateRelatedRequirementIds(item.relatedRequirementIds, `${path}.relatedRequirementIds`, errors, requirementIds);
   });
@@ -196,6 +212,14 @@ function validateConflicts(conflicts, errors, context, requirementIds) {
     }
     validateRelatedRequirementIds(item.relatedRequirementIds, `${path}.relatedRequirementIds`, errors, requirementIds);
     if (!isNonEmptyString(item.question)) errors.push(`${path}.question must be a non-empty string.`);
+    if (
+      item.impact !== undefined &&
+      item.impact !== null &&
+      !isValidScopeImpact(item.impact) &&
+      !(context.raw && item.impact === "")
+    ) {
+      errors.push(`${path}.impact must be "blocking", "non-blocking", or null.`);
+    }
   });
 }
 
