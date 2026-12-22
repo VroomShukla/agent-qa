@@ -1,7 +1,16 @@
 import { createInterface } from "node:readline";
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { readProjectConfig } from "../config.js";
 import { RequirementsError } from "../requirements/errors.js";
+import {
+  MAX_RECIPE_BYTES,
+  resolveApprovedPath,
+} from "./browser/policy.js";
+import {
+  describeBrowserStep,
+  extractSyntheticData,
+} from "./browser/recipe.js";
 import { VERIFICATION_RUN_STATUS, VERIFICATION_METHODS } from "./constants.js";
 import { verifyEvidenceIntegrity } from "./evidence.js";
 import { VerificationError } from "./errors.js";
@@ -9,6 +18,7 @@ import { discoverProjectTests } from "./project-tests/discovery.js";
 import {
   createVerificationPlan,
   executeVerificationRun,
+  mapBrowserRecipe,
   mapProjectTest,
 } from "./service.js";
 import {
@@ -29,7 +39,9 @@ Commands:
   map <run-id> <requirement-id> <criterion-number> <test-id> [options]
                      Map a discovered project test to one acceptance criterion
                      Options: --timeout <ms>, --env <NAME> (repeatable)
-  run <run-id> [--allow-test <check-id> ...]
+  browser map <run-id> <requirement-id> <criterion-number> <recipe.json> [--timeout <ms>]
+                     Map a JSON browser recipe to one acceptance criterion
+  run <run-id> [--allow-test <check-id> ...] [--allow-browser <check-id> ...]
                      Validate and run a planned verification
   show <run-id>      Show a verification run and its verdicts
   discover [--json]  List project test scripts and test files (read-only)
@@ -38,13 +50,18 @@ Methods:
   file-inspection    Read-only checks of explicit project files
   manual-review      A checklist for a person. It never gives PASS.
   project-tests      Run explicitly mapped project tests after permission
+  browser            Run an approved browser recipe against an already-running local app
+                     after permission (Playwright with Chromium)
 
-This version does not run project code, tests, servers, or browsers without explicit permission for each test command.
+This version does not run project code, tests, servers, or browsers without explicit permission for each check.
 `;
 
 const MAP_USAGE =
   "Usage: agent-qa verify map <run-id> <requirement-id> <criterion-number> <test-id> [--timeout <ms>] [--env <NAME>]\n";
-const RUN_USAGE = "Usage: agent-qa verify run <run-id> [--allow-test <check-id> ...]\n";
+const BROWSER_MAP_USAGE =
+  "Usage: agent-qa verify browser map <run-id> <requirement-id> <criterion-number> <recipe.json> [--timeout <ms>]\n";
+const RUN_USAGE =
+  "Usage: agent-qa verify run <run-id> [--allow-test <check-id> ...] [--allow-browser <check-id> ...]\n";
 
 async function requireInitialized(cwd) {
   let config;
@@ -65,14 +82,16 @@ function countMethods(plan) {
   let fileInspection = 0;
   let manualReview = 0;
   let projectTests = 0;
+  let browser = 0;
   for (const requirement of plan.requirements) {
     for (const criterion of requirement.criteria) {
       if (criterion.method === VERIFICATION_METHODS.FILE_INSPECTION) fileInspection += 1;
       else if (criterion.method === VERIFICATION_METHODS.PROJECT_TESTS) projectTests += 1;
+      else if (criterion.method === VERIFICATION_METHODS.BROWSER) browser += 1;
       else manualReview += 1;
     }
   }
-  return { fileInspection, manualReview, projectTests };
+  return { fileInspection, manualReview, projectTests, browser };
 }
 
 function printCommandDetails(lines, command, cwd, indent = "      ") {
@@ -89,6 +108,49 @@ function printCommandDetails(lines, command, cwd, indent = "      ") {
   }
 }
 
+function printBrowserConfig(lines, plan) {
+  const browser = plan.browser;
+  if (!browser || typeof browser !== "object" || Array.isArray(browser)) return;
+  lines.push("", "Browser configuration:");
+  lines.push(`  Engine: ${browser.engine ?? "playwright"} (${browser.browser ?? "chromium"})`);
+  lines.push(`  Server mode: ${browser.server?.mode ?? "existing"}`);
+  lines.push(`  Base URL: ${browser.baseUrl ?? "(not set)"}`);
+  const timeoutMs = Number.isInteger(browser.timeoutMs) ? browser.timeoutMs : 30000;
+  lines.push(`  Timeout: ${timeoutMs} ms`);
+}
+
+function printBrowserRecipeLines(lines, plan, check, indent = "        ") {
+  const steps = Array.isArray(check.recipe?.steps) ? check.recipe.steps : [];
+  const firstGoto = steps.find((step) => step?.action === "goto");
+  const baseUrl = plan.browser?.baseUrl;
+  if (firstGoto && typeof baseUrl === "string") {
+    const resolved = resolveApprovedPath(baseUrl, firstGoto.path);
+    if (resolved.valid) lines.push(`${indent}URL: ${resolved.url}`);
+  }
+  if (Number.isInteger(check.timeoutMs)) {
+    lines.push(`${indent}Timeout: ${check.timeoutMs} ms`);
+  }
+  lines.push(`${indent}Ordered browser actions and assertions:`);
+  steps.forEach((step, index) => {
+    lines.push(`${indent}  ${index + 1}. ${describeBrowserStep(step)}`);
+  });
+  const synthetic = extractSyntheticData(check.recipe);
+  if (synthetic.length > 0) {
+    lines.push(`${indent}Synthetic test data:`);
+    for (const entry of synthetic) {
+      if (entry.action === "fill") {
+        lines.push(
+          `${indent}  - fill ${entry.target} = ${JSON.stringify(entry.value)}${entry.sensitive ? " (sensitive)" : ""}`,
+        );
+      } else {
+        lines.push(
+          `${indent}  - select-option ${entry.target} = ${JSON.stringify(entry.values)}`,
+        );
+      }
+    }
+  }
+}
+
 function printPlanRequirements(lines, plan, cwd) {
   const catalogById = new Map(
     (Array.isArray(plan.testCatalog) ? plan.testCatalog : []).map((entry) => [entry.id, entry]),
@@ -101,6 +163,16 @@ function printPlanRequirements(lines, plan, cwd) {
       );
     }
     for (const criterion of requirement.criteria) {
+      if (criterion.method === VERIFICATION_METHODS.BROWSER) {
+        lines.push(
+          `    Criterion ${criterion.index + 1} (${criterion.method}): ${criterion.criterion}`,
+        );
+        for (const check of criterion.checks) {
+          lines.push(`      Check ${check.id}: browser recipe`);
+          printBrowserRecipeLines(lines, plan, check, "        ");
+        }
+        continue;
+      }
       if (criterion.method === VERIFICATION_METHODS.PROJECT_TESTS) {
         lines.push(
           `    Criterion ${criterion.index + 1} (${criterion.method}): ${criterion.criterion}`,
@@ -190,10 +262,11 @@ function parseMapArgs(args) {
   };
 }
 
-function parseRunArgs(args) {
+export function parseRunArgs(args) {
   if (args.length === 0 || args[0].startsWith("--")) return { error: RUN_USAGE };
   const runId = args[0];
   const allowedTestCheckIds = new Set();
+  const allowedBrowserCheckIds = new Set();
   for (let index = 1; index < args.length; index += 1) {
     const option = args[index];
     if (option === "--allow-test") {
@@ -201,11 +274,45 @@ function parseRunArgs(args) {
       if (!checkId || checkId.startsWith("--")) return { error: RUN_USAGE };
       allowedTestCheckIds.add(checkId);
       index += 1;
+    } else if (option === "--allow-browser") {
+      const checkId = args[index + 1];
+      if (!checkId || checkId.startsWith("--")) return { error: RUN_USAGE };
+      allowedBrowserCheckIds.add(checkId);
+      index += 1;
     } else {
       return { error: RUN_USAGE };
     }
   }
-  return { runId, allowedTestCheckIds };
+  return { runId, allowedTestCheckIds, allowedBrowserCheckIds };
+}
+
+function parseBrowserMapArgs(args) {
+  if (args.length < 4) return { error: BROWSER_MAP_USAGE };
+  const [runId, requirementId, criterionText, recipePath, ...options] = args;
+  if (!/^[1-9]\d*$/.test(criterionText)) {
+    return { error: "Criterion number must be a positive integer.\n" };
+  }
+  let timeoutMs = null;
+  for (let index = 0; index < options.length; index += 1) {
+    const option = options[index];
+    if (option === "--timeout") {
+      const value = options[index + 1];
+      if (!value || !/^[1-9]\d*$/.test(value)) {
+        return { error: "Usage: --timeout needs a positive integer in milliseconds.\n" };
+      }
+      timeoutMs = Number(value);
+      index += 1;
+    } else {
+      return { error: BROWSER_MAP_USAGE };
+    }
+  }
+  return {
+    runId,
+    requirementId,
+    criterionNumber: Number(criterionText),
+    recipePath,
+    timeoutMs,
+  };
 }
 
 function createLineReader(input, output) {
@@ -249,14 +356,24 @@ function createLineReader(input, output) {
   };
 }
 
-function createPermissionPrompter({ input, output, cwd, allowedTestCheckIds }) {
+export function createPermissionPrompter({
+  input,
+  output,
+  cwd,
+  allowedTestCheckIds,
+  allowedBrowserCheckIds = new Set(),
+}) {
   let reader = null;
+  const ensureReader = () => {
+    if (!reader) reader = createLineReader(input, output);
+    return reader;
+  };
   return {
     async authorize(request) {
       if (allowedTestCheckIds.has(request.checkId)) {
         return { granted: true, mode: "flag" };
       }
-      if (!reader) reader = createLineReader(input, output);
+      const lineReader = ensureReader();
       output.write(
         `\nPermission required for project test ${request.checkId} (${request.requirementId}, criterion ${request.criterionIndex + 1}):\n`,
       );
@@ -282,7 +399,54 @@ function createPermissionPrompter({ input, output, cwd, allowedTestCheckIds }) {
         `  Additional environment variables: ${request.additionalEnv?.length ? request.additionalEnv.join(", ") : "none"}\n`,
       );
       output.write("Run this test command? [y/N] ");
-      const answer = await reader.nextLine();
+      const answer = await lineReader.nextLine();
+      output.write("\n");
+      return {
+        granted: /^y(?:es)?$/i.test(String(answer ?? "").trim()),
+        mode: "prompt",
+      };
+    },
+    async authorizeBrowser(request) {
+      if (allowedBrowserCheckIds.has(request.checkId)) {
+        return { granted: true, mode: "flag" };
+      }
+      const lineReader = ensureReader();
+      output.write(
+        `\nPermission required for browser check ${request.checkId} (${request.requirementId}, criterion ${request.criterionIndex + 1}):\n`,
+      );
+      output.write(
+        `  Requirement: ${request.requirementId} - ${request.requirementDescription ?? ""}\n`,
+      );
+      output.write(`  Criterion: ${request.criterionText}\n`);
+      output.write(`  URL: ${request.url}\n`);
+      output.write(`  Base URL: ${request.baseUrl}\n`);
+      output.write(
+        `  Browser: ${request.browserName ?? "chromium"} (${request.engine ?? "playwright"}); server mode: ${request.serverMode ?? "existing"}\n`,
+      );
+      output.write(`  Timeout: ${request.timeoutMs} ms\n`);
+      output.write("  Ordered browser actions and assertions:\n");
+      const steps = Array.isArray(request.recipe?.steps) ? request.recipe.steps : [];
+      steps.forEach((step, index) => {
+        output.write(`    ${index + 1}. ${describeBrowserStep(step)}\n`);
+      });
+      output.write("  Synthetic test data:\n");
+      if (!Array.isArray(request.syntheticData) || request.syntheticData.length === 0) {
+        output.write("    None.\n");
+      } else {
+        for (const entry of request.syntheticData) {
+          if (entry.action === "fill") {
+            output.write(
+              `    - fill ${entry.target} = ${JSON.stringify(entry.value)}${entry.sensitive ? " (sensitive; redacted from saved evidence)" : ""}\n`,
+            );
+          } else {
+            output.write(
+              `    - select-option ${entry.target} = ${JSON.stringify(entry.values)}\n`,
+            );
+          }
+        }
+      }
+      output.write("Run this browser check? [y/N] ");
+      const answer = await lineReader.nextLine();
       output.write("\n");
       return {
         granted: /^y(?:es)?$/i.test(String(answer ?? "").trim()),
@@ -419,7 +583,7 @@ async function runPlanCommand({ taskId, cwd, output, errorOutput }) {
     output.write(`Requirement set hash: ${result.run.requirementSet.contentHash}\n`);
     output.write(`Requirements: ${result.plan.requirements.length}\n`);
     output.write(
-      `Criteria: ${criteriaTotal} (file-inspection: ${counts.fileInspection}, manual-review: ${counts.manualReview}, project-tests: ${counts.projectTests})\n`,
+      `Criteria: ${criteriaTotal} (file-inspection: ${counts.fileInspection}, manual-review: ${counts.manualReview}, project-tests: ${counts.projectTests}, browser: ${counts.browser})\n`,
     );
     output.write(
       `Discovered test candidates: ${(result.plan.testCatalog ?? []).length}\n`,
@@ -432,6 +596,75 @@ async function runPlanCommand({ taskId, cwd, output, errorOutput }) {
     output.write(
       `To map a discovered test to a criterion, run 'agent-qa verify map ${result.runId} <requirement-id> <criterion-number> <test-id>'.\n`,
     );
+    output.write(
+      `To map a browser recipe, set browser.baseUrl in plan.json, then run 'agent-qa verify browser map ${result.runId} <requirement-id> <criterion-number> <recipe.json>'.\n`,
+    );
+    return 0;
+  } catch (error) {
+    if (error instanceof VerificationError || error instanceof RequirementsError) {
+      errorOutput.write(`${error.message}\n`);
+      return 1;
+    }
+    throw error;
+  }
+}
+
+async function runBrowserMapCommand({ args, cwd, output, errorOutput }) {
+  try {
+    await requireInitialized(cwd);
+    const parsed = parseBrowserMapArgs(args);
+    if (parsed.error) {
+      errorOutput.write(parsed.error);
+      return 1;
+    }
+    const recipePath = resolve(cwd, parsed.recipePath);
+    let raw;
+    try {
+      raw = await readFile(recipePath, "utf8");
+    } catch (error) {
+      if (error.code === "ENOENT") {
+        throw new VerificationError(
+          `Browser recipe file not found: ${parsed.recipePath}`,
+          "RECIPE_NOT_FOUND",
+        );
+      }
+      throw new VerificationError(
+        `Could not read browser recipe file: ${error.code ?? "read error"}`,
+        "RECIPE_READ_FAILED",
+      );
+    }
+    if (Buffer.byteLength(raw, "utf8") > MAX_RECIPE_BYTES) {
+      throw new VerificationError(
+        `Browser recipe file must be ${MAX_RECIPE_BYTES} bytes or smaller.`,
+        "RECIPE_TOO_LARGE",
+      );
+    }
+    let recipe;
+    try {
+      recipe = JSON.parse(raw);
+    } catch (error) {
+      throw new VerificationError(
+        `Browser recipe is not valid JSON: ${error.message}`,
+        "INVALID_BROWSER_RECIPE",
+      );
+    }
+    const result = await mapBrowserRecipe({
+      cwd,
+      runId: parsed.runId,
+      requirementId: parsed.requirementId,
+      criterionNumber: parsed.criterionNumber,
+      recipe,
+      timeoutMs: parsed.timeoutMs,
+    });
+    const lines = [
+      `Mapped browser recipe to ${parsed.requirementId} criterion ${parsed.criterionNumber} (${result.check.id}).`,
+      `  Requirement: ${result.requirement.requirementId} - ${result.requirement.description}`,
+      `  Criterion: ${result.criterion.criterion}`,
+      `  Base URL: ${result.plan.browser.baseUrl}`,
+    ];
+    printBrowserRecipeLines(lines, result.plan, result.check, "  ");
+    lines.push(`Plan: ${runPlanPath(cwd, parsed.runId)}`);
+    output.write(`${lines.join("\n")}\n`);
     return 0;
   } catch (error) {
     if (error instanceof VerificationError || error instanceof RequirementsError) {
@@ -449,12 +682,14 @@ async function runRunCommand({
   errorOutput,
   input,
   allowedTestCheckIds,
+  allowedBrowserCheckIds,
 }) {
   const prompter = createPermissionPrompter({
     input,
     output,
     cwd,
     allowedTestCheckIds,
+    allowedBrowserCheckIds,
   });
   try {
     await requireInitialized(cwd);
@@ -462,6 +697,7 @@ async function runRunCommand({
       cwd,
       runId,
       authorizeTest: (request) => prompter.authorize(request),
+      authorizeBrowser: (request) => prompter.authorizeBrowser(request),
     });
     const summary = result.verdicts.summary;
     output.write(`Verification run completed: ${runId}\n`);
@@ -476,6 +712,10 @@ async function runRunCommand({
     if (projectTestCommands > 0) {
       output.write(`Project test commands: ${projectTestCommands}\n`);
     }
+    const browserChecks = result.report?.browser?.summary?.totalChecks ?? 0;
+    if (browserChecks > 0) {
+      output.write(`Browser checks: ${browserChecks}\n`);
+    }
     output.write(`JSON report: ${result.reportPaths.json}\n`);
     output.write(`Markdown report: ${result.reportPaths.markdown}\n`);
     output.write(`Evidence index: ${runEvidenceIndexPath(cwd, runId)}\n`);
@@ -488,6 +728,129 @@ async function runRunCommand({
     throw error;
   } finally {
     prompter.close();
+  }
+}
+
+function printBrowserEvidence(lines, integrity, runId) {
+  const items = (integrity.index?.items ?? []).filter((item) => {
+    const payload = integrity.payloads?.[item.id];
+    return (
+      payload &&
+      (item.method === VERIFICATION_METHODS.BROWSER ||
+        String(item.kind ?? "").startsWith("browser"))
+    );
+  });
+  if (items.length === 0) return;
+  lines.push("", "Browser verification evidence:");
+  for (const item of items) {
+    const payload = integrity.payloads[item.id];
+    const data = payload.data ?? {};
+    lines.push(`[${item.id}] ${payload.summary}`);
+    lines.push(
+      `  Requirement: ${data.requirementId ?? "unknown"} criterion ${Number.isInteger(data.criterionIndex) ? data.criterionIndex + 1 : "unknown"}`,
+    );
+    lines.push(
+      `  Browser: ${data.browser?.engine ?? "playwright"} (${data.browser?.name ?? "chromium"}); server mode: ${data.browser?.serverMode ?? "existing"}`,
+    );
+    lines.push(`  Base URL: ${data.baseUrl ?? "unknown"}`);
+    lines.push(`  URL: ${data.page?.url || "unknown"}`);
+    lines.push(`  Page title: ${data.page?.title || "(none)"}`);
+    lines.push(`  Timeout: ${data.timeoutMs ?? "unknown"} ms`);
+    lines.push(
+      `  Permission: ${data.permission?.granted ? "granted" : "not granted"} (${data.permission?.mode ?? "unknown"})`,
+    );
+    lines.push(`  Result: ${data.result ?? "unknown"}`);
+    lines.push(
+      `  Started: ${data.execution?.startedAt ?? "not run"}; completed: ${data.execution?.completedAt ?? "not run"}; duration: ${data.execution?.durationMs ?? 0} ms`,
+    );
+    if (data.policy?.message) lines.push(`  Policy: ${data.policy.message}`);
+    if (data.error?.message) {
+      lines.push(`  Error: ${data.error.code ?? "error"}: ${data.error.message}`);
+    }
+    if (Array.isArray(data.setupInstructions) && data.setupInstructions.length > 0) {
+      lines.push("  Setup instructions:");
+      for (const instruction of data.setupInstructions) {
+        lines.push(`    ${instruction.trim()}`);
+      }
+    }
+    const recipeSteps = Array.isArray(data.recipe?.steps) ? data.recipe.steps : [];
+    if (recipeSteps.length > 0) {
+      lines.push("  Browser recipe:");
+      recipeSteps.forEach((step, index) => {
+        lines.push(`    ${index + 1}. ${describeBrowserStep(step)}`);
+      });
+    }
+    const steps = Array.isArray(data.steps) ? data.steps : [];
+    if (steps.length > 0) {
+      lines.push("  Ordered actions and assertion outcomes:");
+      for (const step of steps) {
+        lines.push(`    ${step.order}. [${step.status ?? "unknown"}] ${step.description ?? step.action}`);
+        if (step.outcome) {
+          lines.push(
+            `       Assertion outcome: ${step.outcome}; expected: ${JSON.stringify(step.expected ?? null)}; observed: ${JSON.stringify(step.observed ?? null)}`,
+          );
+        }
+        if (step.error) {
+          lines.push(`       Error: ${step.error.code}: ${step.error.message}`);
+        }
+        if (step.reason) lines.push(`       Reason: ${step.reason}`);
+      }
+    }
+    const assertions = Array.isArray(data.assertions) ? data.assertions : [];
+    if (assertions.length > 0) {
+      lines.push("  Assertions:");
+      for (const assertion of assertions) {
+        lines.push(
+          `    ${assertion.order}. ${assertion.action} [${assertion.outcome}] expected ${JSON.stringify(assertion.expected ?? null)}, observed ${JSON.stringify(assertion.observed ?? null)}`,
+        );
+        if (assertion.error) {
+          lines.push(`       Error: ${assertion.error.code}: ${assertion.error.message}`);
+        }
+      }
+    }
+    lines.push("  Page text snippet:");
+    if (data.pageText?.snippet) {
+      for (const snippetLine of String(data.pageText.snippet).split("\n")) {
+        lines.push(`    ${snippetLine}`);
+      }
+      if (data.pageText.truncated) lines.push("    (truncated)");
+    } else {
+      lines.push("    (empty)");
+    }
+    lines.push(`  Console errors: ${data.consoleErrors?.length ?? 0}`);
+    for (const entry of data.consoleErrors ?? []) lines.push(`    - ${entry.text}`);
+    lines.push(`  Uncaught page errors: ${data.pageErrors?.length ?? 0}`);
+    for (const entry of data.pageErrors ?? []) {
+      lines.push(`    - ${entry.name ?? "Error"}: ${entry.message ?? ""}`);
+    }
+    lines.push(`  Failed network requests: ${data.failedRequests?.length ?? 0}`);
+    for (const entry of data.failedRequests ?? []) {
+      lines.push(`    - ${entry.method ?? "GET"} ${entry.url ?? ""} (${entry.failure ?? "failed"})`);
+    }
+    lines.push(`  HTTP error responses: ${data.httpErrors?.length ?? 0}`);
+    for (const entry of data.httpErrors ?? []) {
+      lines.push(`    - ${entry.status ?? "unknown"} ${entry.method ?? "GET"} ${entry.url ?? ""}`);
+    }
+    lines.push(`  Blocked requests: ${data.blockedRequests?.length ?? 0}`);
+    for (const entry of data.blockedRequests ?? []) {
+      lines.push(`    - ${entry.method ?? "GET"} ${entry.url ?? ""} (${entry.reason ?? "blocked"})`);
+    }
+    lines.push(`  Blocked browser actions: ${data.policyViolations?.length ?? 0}`);
+    for (const entry of data.policyViolations ?? []) {
+      lines.push(`    - ${entry.type ?? "policy-violation"}${entry.url ? `: ${entry.url}` : ""}`);
+    }
+    const screenshots = Array.isArray(data.artifacts?.screenshots)
+      ? data.artifacts.screenshots
+      : [];
+    lines.push(`  Screenshots: ${screenshots.length}`);
+    for (const screenshot of screenshots) {
+      lines.push(
+        `    - ${screenshot.label ?? "screenshot"} [${screenshot.evidenceId ?? "unknown"}]: .agent-qa/evidence/${runId}/${screenshot.file} (SHA-256 ${screenshot.contentHash}, ${screenshot.size} bytes, captured ${screenshot.capturedAt ?? "unknown"})`,
+      );
+    }
+    for (const error of data.screenshotErrors ?? []) {
+      lines.push(`  Screenshot error (${error.label}): ${error.code}: ${error.message}`);
+    }
   }
 }
 
@@ -510,12 +873,13 @@ async function runShowCommand({ runId, cwd, output, errorOutput }) {
       const { data: plan } = await readRunPlan(cwd, runId);
       lines.push("", "The plan has not run yet.");
       lines.push(`Plan: ${runPlanPath(cwd, runId)}`);
-      lines.push("Requirements:");
+      printBrowserConfig(lines, plan);
+      lines.push("", "Requirements:");
       printPlanRequirements(lines, plan, cwd);
       printTestCatalog(lines, plan, cwd);
       lines.push(
         "",
-        `Map tests with 'agent-qa verify map ${runId} <requirement-id> <criterion-number> <test-id>' or edit the plan JSON.`,
+        `Map tests with 'agent-qa verify map ${runId} <requirement-id> <criterion-number> <test-id>', map a browser recipe with 'agent-qa verify browser map ${runId} <requirement-id> <criterion-number> <recipe.json>', or edit the plan JSON.`,
       );
       lines.push("", `Run 'agent-qa verify run ${runId}' to execute the plan.`);
     } else {
@@ -615,6 +979,8 @@ async function runShowCommand({ runId, cwd, output, errorOutput }) {
         }
       }
 
+      printBrowserEvidence(lines, integrity, runId);
+
       if (!integrity.valid) {
         lines.push("", "Warning: evidence integrity check failed.");
         for (const error of integrity.errors) lines.push(`  - ${error}`);
@@ -664,6 +1030,18 @@ export async function runVerifyCommand({
   if (command === "map") {
     return runMapCommand({ args: rest, cwd, output, errorOutput: errors });
   }
+  if (command === "browser") {
+    if (rest[0] !== "map") {
+      errors.write(BROWSER_MAP_USAGE);
+      return 1;
+    }
+    return runBrowserMapCommand({
+      args: rest.slice(1),
+      cwd,
+      output,
+      errorOutput: errors,
+    });
+  }
   if (command === "run") {
     const parsed = parseRunArgs(rest);
     if (parsed.error) {
@@ -677,6 +1055,7 @@ export async function runVerifyCommand({
       errorOutput: errors,
       input,
       allowedTestCheckIds: parsed.allowedTestCheckIds,
+      allowedBrowserCheckIds: parsed.allowedBrowserCheckIds,
     });
   }
   if (command === "show") {

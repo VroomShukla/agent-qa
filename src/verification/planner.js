@@ -1,6 +1,12 @@
 import { buildRequirementScopeItems } from "../requirements/scope.js";
 import { VERIFICATION_METHODS, VERIFICATION_SCHEMA_VERSION } from "./constants.js";
 import { validateRelativeProjectPath } from "./methods/file-inspection.js";
+import { DEFAULT_BROWSER_TIMEOUT_MS } from "./browser/policy.js";
+import {
+  validateBrowserCheckTimeout,
+  validateBrowserPlanSection,
+  validateBrowserRecipe,
+} from "./browser/recipe.js";
 import {
   isValidEnvironmentVariableName,
   MAX_ADDITIONAL_ENV_VARS,
@@ -19,11 +25,17 @@ export function aggregateRequirementMethod(criterionMethods) {
   if (criterionMethods.every((method) => method === VERIFICATION_METHODS.PROJECT_TESTS)) {
     return VERIFICATION_METHODS.PROJECT_TESTS;
   }
+  if (criterionMethods.every((method) => method === VERIFICATION_METHODS.BROWSER)) {
+    return VERIFICATION_METHODS.BROWSER;
+  }
   if (criterionMethods.every((method) => method === VERIFICATION_METHODS.MANUAL_REVIEW)) {
     return VERIFICATION_METHODS.MANUAL_REVIEW;
   }
   if (criterionMethods.includes(VERIFICATION_METHODS.MANUAL_REVIEW)) {
     return VERIFICATION_METHODS.MANUAL_REVIEW;
+  }
+  if (criterionMethods.includes(VERIFICATION_METHODS.BROWSER)) {
+    return VERIFICATION_METHODS.BROWSER;
   }
   if (criterionMethods.includes(VERIFICATION_METHODS.PROJECT_TESTS)) {
     return VERIFICATION_METHODS.PROJECT_TESTS;
@@ -194,7 +206,14 @@ export function buildPlan({
     requirementSetVersion: set.version,
     requirementSetHash: contentHash,
     generatedAt,
-    planner: "deterministic-file-manual-project-tests-v2",
+    planner: "deterministic-file-manual-project-tests-browser-v3",
+    browser: {
+      engine: "playwright",
+      browser: "chromium",
+      server: { mode: "existing" },
+      baseUrl: null,
+      timeoutMs: DEFAULT_BROWSER_TIMEOUT_MS,
+    },
     testDiscovery: {
       readOnly: true,
       discoveredAt: generatedAt,
@@ -269,6 +288,7 @@ export function validatePlan(
 
   const seenRequirementIds = new Set();
   const seenCheckIds = new Set();
+  let hasBrowserChecks = false;
   plan.requirements.forEach((planRequirement, requirementIndex) => {
     const path = `requirements[${requirementIndex}]`;
     if (!isPlainObject(planRequirement)) {
@@ -294,7 +314,7 @@ export function validatePlan(
       errors.push(`${path}.description must match the approved requirement. Edit the requirement set and approve it again to change requirement text.`);
     }
     if (!ALLOWED_METHODS.has(planRequirement.method)) {
-      errors.push(`${path}.method must be "file-inspection", "manual-review", or "project-tests".`);
+      errors.push(`${path}.method must be "file-inspection", "manual-review", "project-tests", or "browser".`);
     }
     if (!isNonEmptyString(planRequirement.reason)) {
       errors.push(`${path}.reason must be a non-empty string.`);
@@ -321,7 +341,7 @@ export function validatePlan(
         errors.push(`${criterionPath}.criterion must match the approved acceptance criterion.`);
       }
       if (!ALLOWED_METHODS.has(planCriterion.method)) {
-        errors.push(`${criterionPath}.method must be "file-inspection", "manual-review", or "project-tests".`);
+        errors.push(`${criterionPath}.method must be "file-inspection", "manual-review", "project-tests", or "browser".`);
         return;
       }
       criterionMethods.push(planCriterion.method);
@@ -337,6 +357,46 @@ export function validatePlan(
         if (planCriterion.checks.length !== 0) {
           errors.push(`${criterionPath}.checks must be empty for manual-review.`);
         }
+        return;
+      }
+
+      if (planCriterion.method === VERIFICATION_METHODS.BROWSER) {
+        hasBrowserChecks = true;
+        if (planCriterion.checks.length === 0) {
+          errors.push(`${criterionPath}.checks must contain at least one browser check.`);
+        }
+        planCriterion.checks.forEach((check, checkIndex) => {
+          const checkPath = `${criterionPath}.checks[${checkIndex}]`;
+          if (!isPlainObject(check)) {
+            errors.push(`${checkPath} must be an object.`);
+            return;
+          }
+          const allowedCheckKeys = ["id", "method", "type", "recipe", "timeoutMs"];
+          for (const key of Object.keys(check)) {
+            if (!allowedCheckKeys.includes(key)) {
+              errors.push(`${checkPath} has unsupported property "${key}".`);
+            }
+          }
+          if (!isNonEmptyString(check.id) || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(check.id)) {
+            errors.push(`${checkPath}.id must contain only letters, numbers, dots, underscores, or hyphens.`);
+          } else if (seenCheckIds.has(check.id)) {
+            errors.push(`${checkPath}.id is duplicated: ${check.id}.`);
+          } else {
+            seenCheckIds.add(check.id);
+          }
+          if (check.method !== VERIFICATION_METHODS.BROWSER) {
+            errors.push(`${checkPath}.method must be "${VERIFICATION_METHODS.BROWSER}".`);
+          }
+          if (check.type !== "browser") {
+            errors.push(`${checkPath}.type must be "browser".`);
+          }
+          const timeoutError = validateBrowserCheckTimeout(check.timeoutMs);
+          if (timeoutError) errors.push(`${checkPath}.timeoutMs is not valid: ${timeoutError}`);
+          const recipeValidation = validateBrowserRecipe(check.recipe);
+          for (const recipeError of recipeValidation.errors) {
+            errors.push(`${checkPath}.recipe: ${recipeError}`);
+          }
+        });
         return;
       }
 
@@ -449,6 +509,11 @@ export function validatePlan(
     if (!seenRequirementIds.has(requirementId)) {
       errors.push(`The plan is missing requirement ${requirementId}.`);
     }
+  }
+
+  const browserSectionErrors = validateBrowserPlanSection(plan.browser, { hasBrowserChecks });
+  for (const browserError of browserSectionErrors) {
+    errors.push(browserError);
   }
 
   return { valid: errors.length === 0, errors };

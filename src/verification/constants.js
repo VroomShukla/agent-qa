@@ -2,6 +2,7 @@ export const VERIFICATION_METHODS = Object.freeze({
   FILE_INSPECTION: "file-inspection",
   MANUAL_REVIEW: "manual-review",
   PROJECT_TESTS: "project-tests",
+  BROWSER: "browser",
 });
 
 export const VERDICTS = Object.freeze({

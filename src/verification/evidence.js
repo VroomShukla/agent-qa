@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { VERIFICATION_SCHEMA_VERSION } from "./constants.js";
 import { VerificationError } from "./errors.js";
@@ -8,6 +8,10 @@ import { evidenceBaseDirectory, serializeJson, writeJsonExclusive, writeTextExcl
 
 function sha256Text(text) {
   return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function sha256Buffer(buffer) {
+  return createHash("sha256").update(buffer).digest("hex");
 }
 
 function padNumber(value) {
@@ -78,6 +82,65 @@ export async function createEvidenceStore({ cwd, runId, now = () => new Date() }
       payloads[id] = payload;
       return { item, payload };
     },
+    async addArtifact({
+      kind,
+      method,
+      requirementIds,
+      checkIds = [],
+      criterionIndex = null,
+      summary,
+      mediaType,
+      extension = "png",
+      data,
+    }) {
+      const buffer = Buffer.isBuffer(data)
+        ? data
+        : data instanceof Uint8Array
+          ? Buffer.from(data)
+          : null;
+      if (!buffer || buffer.length === 0) {
+        throw new VerificationError(
+          "Evidence artifact data must be a non-empty buffer.",
+          "INVALID_ARTIFACT",
+        );
+      }
+      if (typeof mediaType !== "string" || !/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(mediaType)) {
+        throw new VerificationError(
+          "Evidence artifact mediaType is not valid.",
+          "INVALID_ARTIFACT",
+        );
+      }
+      if (typeof extension !== "string" || !/^[a-z0-9]+$/i.test(extension)) {
+        throw new VerificationError(
+          "Evidence artifact extension is not valid.",
+          "INVALID_ARTIFACT",
+        );
+      }
+      const number = items.length + 1;
+      const id = `EV-${padNumber(number)}`;
+      const fileName = `artifact-${padNumber(number)}.${extension}`;
+      const createdAt = (typeof now === "function" ? now() : new Date()).toISOString();
+      const path = join(directory, fileName);
+      await writeFile(path, buffer, { flag: "wx" });
+      const contentHash = sha256Buffer(buffer);
+      const item = {
+        id,
+        kind,
+        method,
+        requirementIds,
+        checkIds,
+        criterionIndex,
+        createdAt,
+        summary: redactDeep(summary),
+        file: fileName,
+        contentHash,
+        size: buffer.length,
+        artifact: true,
+        mediaType,
+      };
+      items.push(item);
+      return { item };
+    },
     async writeIndex() {
       const index = redactDeep({
         schemaVersion: VERIFICATION_SCHEMA_VERSION,
@@ -129,6 +192,7 @@ export async function verifyEvidenceIntegrity(cwd, runId) {
       errors: [`Could not read evidence index for run ${runId}: ${error.code ?? error.message}`],
       index: null,
       payloads: {},
+      artifacts: {},
     };
   }
   let index;
@@ -140,6 +204,7 @@ export async function verifyEvidenceIntegrity(cwd, runId) {
       errors: ["Evidence index is not valid JSON."],
       index: null,
       payloads: {},
+      artifacts: {},
     };
   }
   if (!isPlainObject(index) || !Array.isArray(index.items)) {
@@ -148,10 +213,12 @@ export async function verifyEvidenceIntegrity(cwd, runId) {
       errors: ["Evidence index must contain an items array."],
       index: null,
       payloads: {},
+      artifacts: {},
     };
   }
   if (index.runId !== runId) errors.push("Evidence index runId does not match the requested run.");
   const payloads = {};
+  const artifacts = {};
   const seenIds = new Set();
   for (const [position, item] of index.items.entries()) {
     const label = `items[${position}]`;
@@ -170,6 +237,37 @@ export async function verifyEvidenceIntegrity(cwd, runId) {
     seenIds.add(item.id);
     if (!isSafeEvidenceFile(item.file)) {
       errors.push(`${label}.file must be a safe file name inside the evidence folder.`);
+      continue;
+    }
+    if (item.artifact === true) {
+      if (typeof item.mediaType !== "string" || item.mediaType.length === 0) {
+        errors.push(`${label}.mediaType must be a non-empty string for an artifact.`);
+      }
+      let buffer;
+      try {
+        buffer = await readFile(join(evidenceDirectory(cwd, runId), item.file));
+      } catch (error) {
+        errors.push(`Evidence file ${item.file} could not be read: ${error.code ?? "read error"}.`);
+        continue;
+      }
+      const actualHash = sha256Buffer(buffer);
+      if (actualHash !== item.contentHash) {
+        errors.push(`Evidence file ${item.file} hash does not match the index.`);
+        continue;
+      }
+      if (buffer.length !== item.size) {
+        errors.push(`Evidence file ${item.file} size does not match the index.`);
+      }
+      artifacts[item.id] = {
+        id: item.id,
+        kind: item.kind,
+        method: item.method,
+        file: item.file,
+        contentHash: item.contentHash,
+        size: item.size,
+        mediaType: item.mediaType,
+        summary: item.summary,
+      };
       continue;
     }
     let text;
@@ -212,5 +310,5 @@ export async function verifyEvidenceIntegrity(cwd, runId) {
     }
     payloads[item.id] = payload;
   }
-  return { valid: errors.length === 0, errors, index, payloads };
+  return { valid: errors.length === 0, errors, index, payloads, artifacts };
 }

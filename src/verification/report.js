@@ -1,4 +1,5 @@
 import { VERIFICATION_METHODS, VERIFICATION_SCHEMA_VERSION } from "./constants.js";
+import { describeBrowserStep } from "./browser/recipe.js";
 import { redactDeep, redactSecrets } from "./redact.js";
 
 const NO_PROJECT_TEST_LIMITATIONS = [
@@ -14,6 +15,16 @@ const PROJECT_TEST_LIMITATIONS = [
   "Test coverage depends on the explicit mapping between tests and acceptance criteria. A successful test suite does not pass unmapped requirements.",
   "A test runner that does not report parseable test results cannot produce PASS from exit code zero alone.",
   "No development servers or browser checks were run.",
+  "Manual review items need a person to collect direct evidence before they can pass.",
+];
+
+const BROWSER_LIMITATIONS = [
+  "Browser checks drive Chromium through Playwright with the operating system permissions of the Agent QA process. This is not a security sandbox.",
+  "A browser check runs only after explicit permission for that check in this run. Permission is not saved or reused.",
+  "Stage 6.3 Phase 1 uses an already-running local application. Agent QA does not start or stop development servers.",
+  "Browser navigation and requests are limited to localhost, 127.0.0.1, and ::1 origins. External requests, downloads, uploads, popups, file URLs, and new tabs are blocked.",
+  "A passing browser check needs direct assertion evidence with no unexpected browser errors or failed requests. A screenshot alone never gives PASS.",
+  "Password fields are masked in screenshots. Screenshots can still show other page content and synthetic test data.",
   "Manual review items need a person to collect direct evidence before they can pass.",
 ];
 
@@ -74,6 +85,239 @@ function projectTestEvidenceDetails(evidenceBundle) {
   };
 }
 
+function browserEvidenceDetails(evidenceBundle) {
+  const checks = [];
+  const items = Array.isArray(evidenceBundle.index?.items) ? evidenceBundle.index.items : [];
+  for (const item of items) {
+    const payload = evidenceBundle.payloads?.[item.id];
+    if (!payload) continue;
+    const data = payload.data ?? {};
+    const isBrowser =
+      item.method === VERIFICATION_METHODS.BROWSER ||
+      payload.method === VERIFICATION_METHODS.BROWSER ||
+      String(item.kind ?? "").startsWith("browser");
+    if (!isBrowser) continue;
+    checks.push({
+      evidenceId: item.id,
+      requirementIds: data.requirementId ? [data.requirementId] : item.requirementIds ?? [],
+      criterionIndex: Number.isInteger(data.criterionIndex)
+        ? data.criterionIndex
+        : item.criterionIndex,
+      criterion: data.criterion ?? null,
+      checkIds: data.checkId ? [data.checkId] : item.checkIds ?? [],
+      summary: payload.summary ?? item.summary ?? "",
+      result: data.result ?? null,
+      browser: data.browser ?? null,
+      baseUrl: data.baseUrl ?? null,
+      timeoutMs: data.timeoutMs ?? null,
+      permission: data.permission ?? null,
+      execution: data.execution ?? null,
+      page: data.page ?? null,
+      recipe: data.recipe ?? null,
+      steps: Array.isArray(data.steps) ? data.steps : [],
+      assertions: Array.isArray(data.assertions) ? data.assertions : [],
+      pageText: data.pageText ?? null,
+      consoleErrors: Array.isArray(data.consoleErrors) ? data.consoleErrors : [],
+      pageErrors: Array.isArray(data.pageErrors) ? data.pageErrors : [],
+      failedRequests: Array.isArray(data.failedRequests) ? data.failedRequests : [],
+      httpErrors: Array.isArray(data.httpErrors) ? data.httpErrors : [],
+      blockedRequests: Array.isArray(data.blockedRequests) ? data.blockedRequests : [],
+      policyViolations: Array.isArray(data.policyViolations) ? data.policyViolations : [],
+      screenshotErrors: Array.isArray(data.screenshotErrors) ? data.screenshotErrors : [],
+      screenshots: Array.isArray(data.artifacts?.screenshots)
+        ? data.artifacts.screenshots
+        : [],
+      setupInstructions: Array.isArray(data.setupInstructions) ? data.setupInstructions : null,
+      policy: data.policy ?? null,
+      error: data.error ?? null,
+    });
+  }
+  const assertions = checks.flatMap((check) => check.assertions);
+  const sumLength = (key) =>
+    checks.reduce((total, check) => total + (Array.isArray(check[key]) ? check[key].length : 0), 0);
+  return {
+    checks,
+    summary: {
+      totalChecks: checks.length,
+      passedChecks: checks.filter((check) => check.result === "all-assertions-passed").length,
+      failedChecks: checks.filter((check) => check.result === "assertion-failed").length,
+      blockedChecks: checks.filter((check) =>
+        [
+          "permission-denied",
+          "playwright-unavailable",
+          "browser-unavailable",
+          "missing-prerequisite",
+          "invalid-recipe",
+        ].includes(check.result),
+      ).length,
+      permissionDeniedChecks: checks.filter(
+        (check) => check.permission?.requested && !check.permission?.granted,
+      ).length,
+      passedAssertions: assertions.filter((assertion) => assertion.outcome === "pass").length,
+      failedAssertions: assertions.filter((assertion) => assertion.outcome === "fail").length,
+      errorAssertions: assertions.filter((assertion) => assertion.outcome === "error").length,
+      screenshots: sumLength("screenshots"),
+      consoleErrors: sumLength("consoleErrors"),
+      pageErrors: sumLength("pageErrors"),
+      failedRequests: sumLength("failedRequests"),
+      httpErrors: sumLength("httpErrors"),
+      blockedRequests: sumLength("blockedRequests"),
+      policyViolations: sumLength("policyViolations"),
+    },
+  };
+}
+
+function appendBrowserEvidenceMarkdown(lines, browser, runId) {
+  lines.push("## Browser verification evidence", "");
+  if (browser.checks.length === 0) {
+    lines.push("No browser checks were mapped for this run.", "");
+    return;
+  }
+  const summary = browser.summary;
+  lines.push(
+    `- Checks: ${summary.totalChecks}`,
+    `- Passed checks: ${summary.passedChecks}`,
+    `- Failed checks: ${summary.failedChecks}`,
+    `- Blocked checks: ${summary.blockedChecks}`,
+    `- Permission denied checks: ${summary.permissionDeniedChecks}`,
+    `- Assertions passed: ${summary.passedAssertions}`,
+    `- Assertions failed: ${summary.failedAssertions}`,
+    `- Assertion errors: ${summary.errorAssertions}`,
+    `- Screenshots: ${summary.screenshots}`,
+    `- Console errors: ${summary.consoleErrors}`,
+    `- Uncaught page errors: ${summary.pageErrors}`,
+    `- Failed network requests: ${summary.failedRequests}`,
+    `- HTTP error responses: ${summary.httpErrors}`,
+    `- Blocked requests: ${summary.blockedRequests}`,
+    `- Blocked browser actions: ${summary.policyViolations}`,
+    "",
+  );
+  for (const check of browser.checks) {
+    lines.push(
+      `### ${check.evidenceId}: Browser check for ${check.requirementIds.join(", ") || "unknown"} criterion ${Number.isInteger(check.criterionIndex) ? check.criterionIndex + 1 : "unknown"}`,
+      "",
+      `- **Summary:** ${check.summary}`,
+      `- **Result:** ${check.result ?? "unknown"}`,
+      `- **URL:** ${check.page?.url || check.baseUrl || "unknown"}`,
+      `- **Page title:** ${check.page?.title || "(none)"}`,
+      `- **Browser:** ${check.browser?.engine ?? "playwright"} (${check.browser?.name ?? "chromium"}); server mode: ${check.browser?.serverMode ?? "existing"}`,
+      `- **Base URL:** ${check.baseUrl ?? "unknown"}`,
+      `- **Timeout:** ${check.timeoutMs ?? "unknown"} ms`,
+      `- **Permission:** ${check.permission?.granted ? `granted (${check.permission?.mode ?? "explicit"})` : `not granted (${check.permission?.mode ?? "not requested"})`}`,
+      `- **Started:** ${check.execution?.startedAt ?? "not run"}`,
+      `- **Completed:** ${check.execution?.completedAt ?? "not run"}`,
+      `- **Duration:** ${check.execution?.durationMs ?? 0} ms`,
+    );
+    if (check.policy?.message) lines.push(`- **Policy:** ${check.policy.message}`);
+    if (check.error?.message) {
+      lines.push(`- **Error:** \`${check.error.code ?? "error"}\`: ${check.error.message}`);
+    }
+    if (Array.isArray(check.setupInstructions) && check.setupInstructions.length > 0) {
+      lines.push("", "**Setup instructions:**", "");
+      for (const instruction of check.setupInstructions) {
+        lines.push(`- ${instruction}`);
+      }
+    }
+    lines.push("", "**Browser recipe and ordered actions:**", "");
+    const recipeSteps = check.recipe?.steps ?? [];
+    if (recipeSteps.length === 0) {
+      lines.push("- No browser recipe steps were recorded.");
+    } else {
+      recipeSteps.forEach((step, index) => {
+        lines.push(`- ${index + 1}. ${describeBrowserStep(step)}`);
+      });
+    }
+    lines.push("", "**Assertion outcomes:**", "");
+    if (check.assertions.length === 0) {
+      lines.push("- No assertion outcomes were recorded.");
+    } else {
+      for (const assertion of check.assertions) {
+        lines.push(
+          `- ${assertion.order}. ${assertion.action} [${assertion.outcome}] - expected \`${JSON.stringify(assertion.expected ?? null)}\`, observed \`${JSON.stringify(assertion.observed ?? null)}\``,
+        );
+        if (assertion.error) {
+          lines.push(`  - Error: ${assertion.error.code}: ${assertion.error.message}`);
+        }
+      }
+    }
+    lines.push("", "**Step results:**", "");
+    if (check.steps.length === 0) {
+      lines.push("- No step results were recorded.");
+    } else {
+      for (const step of check.steps) {
+        lines.push(`- ${step.order}. [${step.status ?? "unknown"}] ${step.description ?? step.action}`);
+        if (step.error) {
+          lines.push(`  - Error: ${step.error.code}: ${step.error.message}`);
+        }
+        if (step.reason) lines.push(`  - Reason: ${step.reason}`);
+      }
+    }
+    lines.push("", "**Screenshots:**", "");
+    if (check.screenshots.length === 0) {
+      lines.push("- None.");
+    } else {
+      for (const screenshot of check.screenshots) {
+        lines.push(
+          `- ${screenshot.label ?? "screenshot"}: \`.agent-qa/evidence/${runId}/${screenshot.file}\` (SHA-256 \`${screenshot.contentHash}\`, ${screenshot.size} bytes, captured ${screenshot.capturedAt ?? "unknown"}, evidence ${screenshot.evidenceId ?? "unknown"})`,
+        );
+      }
+    }
+    if (check.screenshotErrors.length > 0) {
+      lines.push("- Screenshot errors:");
+      for (const error of check.screenshotErrors) {
+        lines.push(`  - ${error.label}: ${error.code}: ${error.message}`);
+      }
+    }
+    lines.push("", "**Browser errors and network events:**", "");
+    const pushEntries = (label, entries, formatter) => {
+      if (entries.length === 0) {
+        lines.push(`- ${label}: none.`);
+        return;
+      }
+      lines.push(`- ${label}:`);
+      for (const entry of entries) {
+        lines.push(`  - ${formatter(entry)}`);
+      }
+    };
+    pushEntries("Console errors", check.consoleErrors, (entry) => entry.text);
+    pushEntries(
+      "Uncaught page errors",
+      check.pageErrors,
+      (entry) => `${entry.name}: ${entry.message}`,
+    );
+    pushEntries(
+      "Failed network requests",
+      check.failedRequests,
+      (entry) => `${entry.method} ${entry.url} (${entry.failure})`,
+    );
+    pushEntries(
+      "HTTP error responses",
+      check.httpErrors,
+      (entry) => `${entry.status} ${entry.method} ${entry.url}`,
+    );
+    pushEntries(
+      "Blocked requests",
+      check.blockedRequests,
+      (entry) => `${entry.method} ${entry.url} (${entry.reason})`,
+    );
+    pushEntries(
+      "Blocked browser actions",
+      check.policyViolations,
+      (entry) => `${entry.type}${entry.url ? `: ${entry.url}` : ""}`,
+    );
+    lines.push("", "**Visible page text snippet:**", "");
+    if (check.pageText?.snippet) {
+      for (const line of String(check.pageText.snippet).split("\n")) {
+        lines.push(`    ${line}`);
+      }
+      if (check.pageText.truncated) lines.push("    (truncated)");
+    } else {
+      lines.push("    (empty)");
+    }
+    lines.push("");
+  }
+}
+
 function pushOutputBlock(lines, label, text) {
   lines.push(`- **${label}:**`);
   const normalized = String(text ?? "").replace(/\r\n?/g, "\n");
@@ -116,10 +360,23 @@ export function buildVerificationReport({
 }) {
   const artifacts = relativeArtifacts(run.id);
   const projectTests = projectTestEvidenceDetails(evidenceBundle);
-  const limitations =
+  const browser = browserEvidenceDetails(evidenceBundle);
+  const baseLimitations =
     projectTests.commands.length > 0
       ? PROJECT_TEST_LIMITATIONS
       : NO_PROJECT_TEST_LIMITATIONS;
+  const limitations =
+    browser.checks.length > 0
+      ? [
+          ...baseLimitations.filter(
+            (item) =>
+              !/No project tests were mapped|No development servers or browser checks|No project tests, servers, commands, or browsers/.test(
+                item,
+              ),
+          ),
+          ...BROWSER_LIMITATIONS,
+        ]
+      : baseLimitations;
   const report = redactDeep({
     schemaVersion: VERIFICATION_SCHEMA_VERSION,
     reportType: "agent-qa-verification-report",
@@ -150,6 +407,7 @@ export function buildVerificationReport({
       evidence: evidenceDetails(run.id, verdict.evidenceIds, evidenceBundle),
     })),
     projectTests,
+    browser,
     artifacts,
     limitations,
     planSummary: {
@@ -375,6 +633,8 @@ export function buildVerificationReport({
       lines.push("");
     }
   }
+
+  appendBrowserEvidenceMarkdown(lines, report.browser, run.id);
 
   lines.push(
     "## Scope and limitations",

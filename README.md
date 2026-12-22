@@ -69,7 +69,8 @@ The project uses native JavaScript modules and Node's built-in test runner, so t
 - `agent-qa verify plan <task-id>` creates a verification plan from the latest approved requirement set.
 - `agent-qa verify discover [--json]` lists project test scripts and test files without running them.
 - `agent-qa verify map <run-id> <requirement-id> <criterion-number> <test-id>` maps a discovered test to one acceptance criterion.
-- `agent-qa verify run <run-id>` validates and runs a planned verification. Project test commands need explicit permission.
+- `agent-qa verify browser map <run-id> <requirement-id> <criterion-number> <recipe.json>` maps a JSON browser recipe to one acceptance criterion.
+- `agent-qa verify run <run-id>` validates and runs a planned verification. Project test commands and browser checks need explicit permission for each check.
 - `agent-qa verify show <run-id>` shows the plan, verdicts, and evidence references.
 
 ## Original task capture
@@ -362,7 +363,7 @@ The CLI uses `src/requirements/providers/index.js` to find providers. Ollama is 
 - Agent QA reports Gemini rate limits and service errors. It does not retry automatically. Wait and run `generate` again later.
 - The extractor flags vague instructions and conflicts. It does not ask the developer interactive questions or resolve conflicts for you.
 - Review and edit the JSON before approval. Validation checks structure and trace links, not whether the requirements are correct.
-- The verification engine supports read-only file inspection, manual review, and explicitly mapped project tests. Browser automation, arbitrary project commands, and automatic task-completion decisions are not implemented yet.
+- The verification engine supports read-only file inspection, manual review, explicitly mapped project tests, and explicit browser recipes when Playwright and Chromium are installed. Arbitrary project commands and automatic task-completion decisions are not implemented yet.
 - Google Antigravity prompt capture still has the `PreInvocation` limitation described above.
 
 ### Testing requirement extraction
@@ -634,4 +635,227 @@ This integration is automatic after workspace trust. Antigravity blocks workspac
 
 Run `agent-qa integrations status` to check the installation and working state. Run `agent-qa integrations remove` to remove the Agent QA hook and script.
 
-Stage 6.2 adds explicitly mapped project tests with per-check permission, safe command execution, redaction, and report coverage. Browser verification is not implemented yet.
+## Browser verification (Stage 6.3 Phase 1)
+
+Stage 6.3 Phase 1 adds a separate `browser` verification method. Agent QA opens an already-running local web application with Playwright and Chromium, runs an approved JSON recipe, and records evidence. Existing methods and runs keep working. Playwright is optional and loaded only when a browser check runs. Agent QA never installs Playwright or browsers.
+
+Phase 1 does not start or stop application servers. It does not run `developmentServer.command` from project configuration. Set `server.mode` to `"existing"` and start the application yourself.
+
+### Install Playwright
+
+Install Playwright and Chromium in the project where you run Agent QA:
+
+```sh
+npm install --save-dev playwright
+npx playwright install chromium
+```
+
+Agent QA looks for `playwright` in the target project folder first, then in its own module location. If Playwright or Chromium is missing, the check records `NOT TESTED` and shows setup instructions. It performs no browser actions in that case. Other verification methods do not load Playwright. The core package still works without Playwright installed.
+
+### Browser plan section
+
+`verify plan` adds a browser section to `plan.json`:
+
+```json
+"browser": {
+  "engine": "playwright",
+  "browser": "chromium",
+  "server": { "mode": "existing" },
+  "baseUrl": null,
+  "timeoutMs": 30000
+}
+```
+
+Set `browser.baseUrl` to a fixed local origin before mapping a recipe, for example `http://127.0.0.1:4173/`. The base URL must use `http://` or `https://` with host `localhost`, `127.0.0.1`, or `::1`. It must have only the root path `/`, with no query, hash, or credentials. `timeoutMs` must be from 1000 to 120000. The default is 30000.
+
+### Browser recipes
+
+Map a JSON recipe to one acceptance criterion:
+
+```sh
+agent-qa verify browser map <run-id> <requirement-id> <criterion-number> <recipe.json> [--timeout <ms>]
+```
+
+A recipe file contains only a `steps` array. The first step must be `goto` with a local path. Every recipe needs at least one direct assertion. A recipe can have 1 to 30 steps and must be 64 KiB or smaller.
+
+```json
+{
+  "steps": [
+    { "action": "goto", "path": "/" },
+    {
+      "action": "fill",
+      "locator": { "label": "Email address" },
+      "value": "qa@example.test"
+    },
+    {
+      "action": "fill",
+      "locator": { "label": "Password" },
+      "value": "Synthetic-Pass-123!",
+      "sensitive": true
+    },
+    {
+      "action": "click",
+      "locator": { "role": "button", "name": "Sign in" }
+    },
+    {
+      "action": "expect-visible",
+      "locator": { "role": "status" }
+    },
+    {
+      "action": "expect-text",
+      "locator": { "role": "status" },
+      "text": "Authentication is not configured in this demo."
+    },
+    { "action": "expect-url", "path": "/" }
+  ]
+}
+```
+
+Allowed actions: `goto`, `fill`, `click`, `select-option`, `check`, and `uncheck`. Allowed assertions: `expect-visible`, `expect-hidden`, `expect-text`, `expect-value`, and `expect-url`.
+
+- `goto` and `expect-url` use a local `path` such as `/` or `/login?mode=demo`.
+- `fill` uses `locator` and `value`. Add `"sensitive": true` for secret-like synthetic data.
+- `select-option` uses `locator` and a `values` array of 1 to 10 strings.
+- `expect-text` uses `locator`, `text`, and optional boolean `exact`.
+- `expect-value` uses `locator` and `value`.
+- `check`, `uncheck`, `expect-visible`, and `expect-hidden` use `locator`.
+
+Locators are semantic objects. Use exactly one kind: `role` with optional `name` and `exact`, `label`, `placeholder`, `text`, `altText`, `title`, or `testId`. `label`, `placeholder`, `text`, `altText`, and `title` also accept optional boolean `exact`. CSS selectors, XPath, raw selector strings, arbitrary JavaScript, `eval`, scripts, file URLs, uploads, and downloads are rejected.
+
+Mapping a browser recipe changes that criterion to the `browser` method. If the criterion had file inspection, manual review, or project-test checks, those checks are removed for that criterion and replaced with the recipe check. Map the criterion again or edit `plan.json` to add more browser checks.
+
+### Permission
+
+Before each browser check, `verify run` shows the requirement, acceptance criterion, exact local URL, every ordered action and assertion, synthetic test data, and timeout. It asks for permission. Only `y` or `yes` grants permission. A denial records a blocked check, runs no browser actions, and gives the requirement `NOT TESTED`.
+
+For automation, `--allow-browser <check-id>` grants permission for one specific check in that command. Repeat the option for more checks. Permission is not saved to project configuration, the plan, or earlier runs. Each new verification run needs permission again.
+
+### Browser security
+
+- Agent QA allows only local URLs with host `localhost`, `127.0.0.1`, or `::1`. URLs with credentials are rejected.
+- Navigation must stay on the approved local origin. External requests and redirects are blocked before they reach external networks.
+- Downloads, uploads, file URLs, popups, new tabs, and disallowed URL schemes are blocked.
+- Each check uses a fresh browser context. Service workers are blocked.
+- Recipes must use synthetic test data only. Do not put real credentials or private data in a recipe.
+- Sensitive fill values, password-like locator names or labels, and detected `input[type=password]` fields are redacted from saved evidence. The permission prompt still shows the synthetic test data so you can review it before approval.
+- Password fields are masked in screenshots. Agent QA never saves cookies, storage contents, or password field values.
+- Limits include 30 steps per recipe, a 64 KiB recipe file, a 4000-character page-text snippet, 1000-character evidence text fields, a 5 MiB screenshot limit, 50 error entries, a 1 to 120 second check timeout, and a 180 second total execution limit per check.
+
+The permission prompt and route blocking reduce risk, but browser checks still run against your local application. This is not a security sandbox.
+
+### Browser evidence and verdicts
+
+Each browser evidence file records the URL and page title, ordered actions, assertion outcomes with expected and observed values, a visible page-text snippet, console errors, uncaught page errors, failed requests, HTTP error responses, blocked requests, policy violations, permission decision, timestamps, and screenshot references.
+
+Screenshots are saved as binary artifacts in the run evidence folder with SHA-256 hashes and integrity checks. A screenshot is captured after each check and after a failed assertion when possible. Password fields are masked. A screenshot alone never gives `PASS`.
+
+- `PASS`: direct browser assertions satisfy every mapped acceptance criterion and there are no unexpected browser errors, failed requests, blocked requests, HTTP error responses, or incomplete evidence. Material unresolved scope questions still prevent `PASS`. Non-blocking missing information does not prevent `PASS`.
+- `FAIL`: a direct assertion shows that required behavior is missing or incorrect.
+- `NEEDS REVIEW`: a timeout, ambiguous selector, unexpected browser error, failed request, HTTP error response, blocked request, incomplete evidence, or screenshot failure occurred.
+- `NOT TESTED`: permission was denied, Playwright is unavailable, Chromium is unavailable, a prerequisite is missing, or the recipe cannot be used.
+
+The JSON and Markdown reports include a `## Browser verification evidence` section with configurations, recipes, assertion outcomes, browser errors, screenshots, paths, and hashes. `verify show` prints browser recipes before execution and browser evidence after execution. Completed-run protection still refuses to run or overwrite a completed run.
+
+### Browser limitations
+
+- Phase 1 supports an existing local server only. It does not start or stop servers, and it does not run the configured development server command.
+- Chromium is the only supported browser in this phase.
+- Recipes must use semantic locators. CSS selectors, XPath, arbitrary JavaScript, uploads, and downloads are not supported.
+- Automatic browser recipe generation is not implemented. Recipes are written or reviewed by a person.
+- Evidence text is truncated at the documented limits. Large pages, long errors, and many network events keep only the first entries.
+- The optional real-browser integration test runs only when Playwright and Chromium are installed. Otherwise it is skipped with the setup reason.
+
+### Testing browser verification with the demo login app
+
+The demo app is at `C:\Users\rajan\Desktop\QA-Integration-Tests\Codex`. Do not edit or delete its existing `.agent-qa` tasks, requirements, or approval records. Creating a new verification run adds new files under `.agent-qa` and leaves the existing records unchanged.
+
+1. Start the demo app manually in one terminal:
+
+```powershell
+Set-Location "C:\Users\rajan\Desktop\QA-Integration-Tests\Codex"
+npm start
+```
+
+Leave it running at `http://127.0.0.1:4173`.
+
+2. Optional: install Playwright and Chromium in the demo app folder so Agent QA can use them from the target project:
+
+```powershell
+Set-Location "C:\Users\rajan\Desktop\QA-Integration-Tests\Codex"
+npm install --save-dev playwright
+npx playwright install chromium
+```
+
+3. In another terminal, run Agent QA from the demo app folder and create a new plan from the approved task. Existing tasks and requirement sets are not changed:
+
+```sh
+agent-qa verify plan task-964384cf-c2a9-48e9-ac46-88a1deb5638b
+```
+
+4. Edit the new run's `.agent-qa/verification-runs/<run-id>/plan.json` and set `browser.baseUrl` to `http://127.0.0.1:4173/`.
+
+5. Save these recipes as separate JSON files. They match the approved requirements for the demo login page.
+
+`login-page.json`:
+
+```json
+{
+  "steps": [
+    { "action": "goto", "path": "/" },
+    {
+      "action": "expect-visible",
+      "locator": { "role": "heading", "name": "Sign in to your account" }
+    },
+    { "action": "expect-url", "path": "/" }
+  ]
+}
+```
+
+`email-field.json`:
+
+```json
+{
+  "steps": [
+    { "action": "goto", "path": "/" },
+    { "action": "expect-visible", "locator": { "label": "Email address" } }
+  ]
+}
+```
+
+`password-field.json`:
+
+```json
+{
+  "steps": [
+    { "action": "goto", "path": "/" },
+    { "action": "expect-visible", "locator": { "label": "Password" } }
+  ]
+}
+```
+
+`password-reset-link.json`:
+
+```json
+{
+  "steps": [
+    { "action": "goto", "path": "/" },
+    { "action": "expect-visible", "locator": { "role": "link", "name": "Forgot password?" } }
+  ]
+}
+```
+
+6. Map the recipes to the existing criteria:
+
+```sh
+agent-qa verify browser map <run-id> REQ-001 1 login-page.json
+agent-qa verify browser map <run-id> REQ-001 2 email-field.json
+agent-qa verify browser map <run-id> REQ-002 1 login-page.json
+agent-qa verify browser map <run-id> REQ-002 2 password-field.json
+agent-qa verify browser map <run-id> REQ-003 1 password-reset-link.json
+```
+
+7. Review the checks with `agent-qa verify show <run-id>`, then run `agent-qa verify run <run-id>` and approve each browser prompt. Use `--allow-browser <check-id>` for a specific check if needed.
+
+8. Run `agent-qa verify show <run-id>` and open the JSON and Markdown reports in `.agent-qa/reports/`. With all checks approved, `REQ-001` and `REQ-002` can get `PASS`. `REQ-003` keeps `NEEDS REVIEW` because its approved requirement has a blocking ambiguity about the password reset destination, even when its browser assertion passes.
+
+## Integrations

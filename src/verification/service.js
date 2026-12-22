@@ -16,6 +16,12 @@ import {
 } from "./constants.js";
 import { createEvidenceStore, evidenceDirectory } from "./evidence.js";
 import { VerificationError } from "./errors.js";
+import { validateLocalBaseUrl } from "./browser/policy.js";
+import {
+  validateBrowserCheckTimeout,
+  validateBrowserPlanSection,
+  validateBrowserRecipe,
+} from "./browser/recipe.js";
 import { getVerificationMethod } from "./methods/index.js";
 import { aggregateRequirementMethod, buildPlan, validatePlan } from "./planner.js";
 import { discoverProjectTests } from "./project-tests/discovery.js";
@@ -308,6 +314,194 @@ export async function mapProjectTest({
   return { run, plan, requirement: planRequirement, criterion, check, test: catalogEntry };
 }
 
+export async function mapBrowserRecipe({
+  cwd,
+  runId,
+  requirementId,
+  criterionNumber,
+  recipe,
+  timeoutMs = null,
+}) {
+  await requireInitialized(cwd);
+  const run = await readVerificationRun(cwd, runId);
+  if (run.status !== VERIFICATION_RUN_STATUS.PLANNED) {
+    throw new VerificationError(
+      `Verification run ${runId} cannot be edited because it is ${run.status}. Only planned runs can be edited. Create a new plan with 'agent-qa verify plan ${run.taskId}'.`,
+      "RUN_NOT_EDITABLE",
+    );
+  }
+
+  let snapshotText;
+  try {
+    snapshotText = await readFile(runSnapshotPath(cwd, runId), "utf8");
+  } catch (error) {
+    throw new VerificationError(
+      `Could not read the requirement snapshot for run ${runId}: ${error.code ?? "read error"}`,
+      "SNAPSHOT_READ_FAILED",
+    );
+  }
+  if (computeRequirementSetHash(snapshotText) !== run.requirementSet.contentHash) {
+    throw new VerificationError(
+      `The requirement snapshot for run ${runId} does not match its recorded hash.`,
+      "SNAPSHOT_HASH_MISMATCH",
+    );
+  }
+  let snapshot;
+  try {
+    snapshot = JSON.parse(snapshotText);
+  } catch {
+    throw new VerificationError("The requirement snapshot is not valid JSON.", "SNAPSHOT_INVALID");
+  }
+
+  const { data: plan } = await readRunPlan(cwd, runId);
+  if (!Array.isArray(plan.requirements)) {
+    throw new VerificationError("The verification plan has no requirements array.", "PLAN_INVALID");
+  }
+  const planRequirement = plan.requirements.find(
+    (entry) => entry?.requirementId === requirementId,
+  );
+  if (!planRequirement) {
+    throw new VerificationError(
+      `Requirement ${requirementId} was not found in the plan for run ${runId}.`,
+      "REQUIREMENT_NOT_IN_PLAN",
+    );
+  }
+  if (
+    !Number.isInteger(criterionNumber) ||
+    criterionNumber < 1 ||
+    criterionNumber > (Array.isArray(planRequirement.criteria) ? planRequirement.criteria.length : 0)
+  ) {
+    throw new VerificationError(
+      `Criterion number must be between 1 and ${Array.isArray(planRequirement.criteria) ? planRequirement.criteria.length : 0} for ${requirementId}.`,
+      "INVALID_CRITERION_NUMBER",
+    );
+  }
+  const criterion = planRequirement.criteria[criterionNumber - 1];
+
+  const browserSection = plan.browser;
+  if (!browserSection || typeof browserSection !== "object" || Array.isArray(browserSection)) {
+    throw new VerificationError(
+      `The plan for run ${runId} has no browser section. Create a new plan with 'agent-qa verify plan ${run.taskId}'.`,
+      "BROWSER_BASE_URL_REQUIRED",
+    );
+  }
+  const baseUrlValue = browserSection.baseUrl;
+  if (
+    baseUrlValue === undefined ||
+    baseUrlValue === null ||
+    (typeof baseUrlValue === "string" && baseUrlValue.trim() === "")
+  ) {
+    throw new VerificationError(
+      `The plan for run ${runId} has no browser.baseUrl. Edit ${runPlanPath(cwd, runId)} and set browser.baseUrl to a local URL such as http://127.0.0.1:4173 before mapping a browser recipe.`,
+      "BROWSER_BASE_URL_REQUIRED",
+    );
+  }
+  const baseValidation = validateLocalBaseUrl(baseUrlValue);
+  if (!baseValidation.valid) {
+    throw new VerificationError(
+      `The plan browser.baseUrl is not valid: ${baseValidation.error}`,
+      "BROWSER_BASE_URL_INVALID",
+    );
+  }
+  const sectionErrors = validateBrowserPlanSection(browserSection, { hasBrowserChecks: false });
+  if (sectionErrors.length > 0) {
+    throw new VerificationError(
+      `The plan browser section is not valid: ${sectionErrors.join(" ")}`,
+      "PLAN_INVALID",
+    );
+  }
+  const recipeValidation = validateBrowserRecipe(recipe);
+  if (!recipeValidation.valid) {
+    throw new VerificationError(
+      `The browser recipe is not valid: ${recipeValidation.errors.join(" ")}`,
+      "INVALID_BROWSER_RECIPE",
+    );
+  }
+  const timeoutError = validateBrowserCheckTimeout(timeoutMs);
+  if (timeoutError) {
+    throw new VerificationError(timeoutError, "INVALID_TIMEOUT");
+  }
+
+  if (!Array.isArray(criterion.checks)) criterion.checks = [];
+  if (criterion.method !== VERIFICATION_METHODS.BROWSER) {
+    criterion.checks = [];
+    criterion.method = VERIFICATION_METHODS.BROWSER;
+    criterion.reason = "Browser recipe was mapped to this criterion by the user.";
+  }
+
+  const usedCheckIds = new Set();
+  for (const requirement of plan.requirements) {
+    for (const criterionEntry of Array.isArray(requirement?.criteria) ? requirement.criteria : []) {
+      for (const check of Array.isArray(criterionEntry?.checks) ? criterionEntry.checks : []) {
+        if (typeof check?.id === "string") usedCheckIds.add(check.id);
+      }
+    }
+  }
+  let checkNumber = 1;
+  let checkId = `CHK-${String(checkNumber).padStart(3, "0")}`;
+  while (usedCheckIds.has(checkId)) {
+    checkNumber += 1;
+    checkId = `CHK-${String(checkNumber).padStart(3, "0")}`;
+  }
+  const check = {
+    id: checkId,
+    method: VERIFICATION_METHODS.BROWSER,
+    type: "browser",
+    recipe,
+    ...(timeoutMs !== null && timeoutMs !== undefined ? { timeoutMs } : {}),
+  };
+  criterion.checks.push(check);
+
+  const criterionMethods = planRequirement.criteria.map((entry) => entry.method);
+  planRequirement.method = aggregateRequirementMethod(criterionMethods);
+  if (!Array.isArray(planRequirement.unresolved) || planRequirement.unresolved.length === 0) {
+    if (planRequirement.method === VERIFICATION_METHODS.BROWSER) {
+      const hasProjectTests = criterionMethods.includes(VERIFICATION_METHODS.PROJECT_TESTS);
+      const hasFileInspection = criterionMethods.includes(VERIFICATION_METHODS.FILE_INSPECTION);
+      planRequirement.reason =
+        hasProjectTests && hasFileInspection
+          ? "Acceptance criteria use explicit browser recipes, project tests, and file inspection."
+          : hasProjectTests
+            ? "Acceptance criteria use explicit browser recipes and project tests."
+            : hasFileInspection
+              ? "Acceptance criteria use explicit browser recipes and file inspection."
+              : "All acceptance criteria are mapped to explicit browser recipes.";
+    } else if (planRequirement.method === VERIFICATION_METHODS.PROJECT_TESTS) {
+      planRequirement.reason = criterionMethods.every(
+        (method) => method === VERIFICATION_METHODS.PROJECT_TESTS,
+      )
+        ? "All acceptance criteria are mapped to explicit project tests."
+        : "Acceptance criteria use explicit project tests and file inspection.";
+    } else if (planRequirement.method === VERIFICATION_METHODS.FILE_INSPECTION) {
+      planRequirement.reason = "All acceptance criteria are explicit static file facts.";
+    } else {
+      planRequirement.reason = "One or more acceptance criteria need manual review.";
+    }
+  }
+
+  const validation = validatePlan(plan, {
+    runId,
+    taskId: run.taskId,
+    snapshot,
+    contentHash: run.requirementSet.contentHash,
+  });
+  if (!validation.valid) {
+    throw new VerificationError(
+      `The edited verification plan is not valid: ${validation.errors.join(" ")}`,
+      "PLAN_INVALID",
+    );
+  }
+  await writeFile(runPlanPath(cwd, runId), serializeJson(plan), "utf8");
+  return {
+    run,
+    plan,
+    requirement: planRequirement,
+    criterion,
+    check,
+    baseUrl: baseValidation.normalized,
+  };
+}
+
 async function confirmSnapshotApproval(cwd, run, snapshot) {
   let task;
   let current;
@@ -363,6 +557,9 @@ export async function executeVerificationRun({
   runId,
   now = () => new Date(),
   authorizeTest = null,
+  authorizeBrowser = null,
+  loadPlaywright = undefined,
+  browserSessionFactory = null,
   env = process.env,
   platform = process.platform,
   maxOutputBytes = undefined,
@@ -486,6 +683,98 @@ export async function executeVerificationRun({
           summary: methodResult.summary,
           evidenceIds: [stored.item.id],
           checkIds: [],
+        });
+        continue;
+      }
+
+      if (planCriterion.method === VERIFICATION_METHODS.BROWSER) {
+        const browserChecks = getVerificationMethod(VERIFICATION_METHODS.BROWSER);
+        const checkResults = [];
+        for (const check of planCriterion.checks) {
+          let methodResult;
+          try {
+            methodResult = await browserChecks.execute({
+              projectRoot: resolve(cwd),
+              requirement,
+              criterionIndex: planCriterion.index,
+              criterionText,
+              planRequirement,
+              planCriterion,
+              check,
+              plan,
+              authorizeBrowser,
+              now,
+              loadPlaywright,
+              browserSessionFactory,
+            });
+          } catch (error) {
+            methodResult = {
+              outcome: "inconclusive",
+              kind: "browser-check-inconclusive",
+              summary:
+                "The browser check could not run because of an unexpected error. The criterion needs review.",
+              data: {
+                requirementId: requirement.id,
+                criterionIndex: planCriterion.index,
+                checkId: check.id,
+                result: "execution-error",
+                error: { code: error?.code ?? "BROWSER_ERROR" },
+              },
+              artifacts: [],
+            };
+          }
+          const screenshots = [];
+          for (const artifact of Array.isArray(methodResult.artifacts) ? methodResult.artifacts : []) {
+            const storedArtifact = await evidenceStore.addArtifact({
+              kind: artifact.kind ?? "browser-screenshot",
+              method: planCriterion.method,
+              requirementIds: [requirement.id],
+              checkIds: [check.id],
+              criterionIndex: planCriterion.index,
+              summary: artifact.summary ?? "Screenshot captured after a browser check.",
+              mediaType: artifact.mediaType ?? "image/png",
+              extension: artifact.extension ?? "png",
+              data: artifact.data,
+            });
+            screenshots.push({
+              evidenceId: storedArtifact.item.id,
+              label: artifact.label ?? "screenshot",
+              file: storedArtifact.item.file,
+              contentHash: storedArtifact.item.contentHash,
+              size: storedArtifact.item.size,
+              mediaType: storedArtifact.item.mediaType,
+              capturedAt: artifact.capturedAt ?? null,
+            });
+          }
+          const data = { ...(methodResult.data ?? {}) };
+          if (screenshots.length > 0) {
+            data.artifacts = { screenshots };
+          }
+          const stored = await evidenceStore.add({
+            kind: methodResult.kind,
+            method: planCriterion.method,
+            requirementIds: [requirement.id],
+            checkIds: [check.id],
+            criterionIndex: planCriterion.index,
+            summary: methodResult.summary,
+            data,
+          });
+          checkResults.push({
+            checkId: check.id,
+            outcome: methodResult.outcome,
+            summary: methodResult.summary,
+            evidenceId: stored.item.id,
+          });
+        }
+        const criterionOutcome = combineCheckOutcomes(checkResults);
+        criteriaResults.push({
+          index: planCriterion.index,
+          criterion: criterionText,
+          method: planCriterion.method,
+          outcome: criterionOutcome,
+          summary: checkResults.map((item) => item.summary).join(" "),
+          evidenceIds: checkResults.map((item) => item.evidenceId),
+          checkIds: checkResults.map((item) => item.checkId),
         });
         continue;
       }

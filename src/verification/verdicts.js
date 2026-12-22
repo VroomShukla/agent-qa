@@ -110,6 +110,8 @@ function overallExplanation(verdict, criteriaResults, scope) {
       explanation = "Direct file-inspection evidence satisfies every acceptance criterion.";
     } else if (methods.size === 1 && methods.has(VERIFICATION_METHODS.PROJECT_TESTS)) {
       explanation = "Direct project-test evidence satisfies every acceptance criterion.";
+    } else if (methods.size === 1 && methods.has(VERIFICATION_METHODS.BROWSER)) {
+      explanation = "Direct browser evidence satisfies every acceptance criterion.";
     }
     if (nonBlocking.length > 0) {
       return `${explanation} Non-blocking missing information is recorded separately and does not block these verified acceptance criteria: ${scopeText(nonBlocking)}.`;
