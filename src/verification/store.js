@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import {
   getLatestApprovedRequirementSet,
@@ -16,6 +16,7 @@ import { VerificationError } from "./errors.js";
 export const RUN_SNAPSHOT_FILE = "requirements.snapshot.json";
 export const RUN_PLAN_FILE = "plan.json";
 export const RUN_VERDICTS_FILE = "verdicts.json";
+export const RUN_CONTEXT_FILE = "context.json";
 export const RUN_FILE = "run.json";
 
 export function verificationRunsDirectory(cwd) {
@@ -56,6 +57,10 @@ export function runPlanPath(cwd, runId) {
 
 export function runVerdictsPath(cwd, runId) {
   return join(runDirectory(cwd, runId), RUN_VERDICTS_FILE);
+}
+
+export function runContextPath(cwd, runId) {
+  return join(runDirectory(cwd, runId), RUN_CONTEXT_FILE);
 }
 
 export function runEvidenceIndexPath(cwd, runId) {
@@ -150,6 +155,71 @@ export async function readRunVerdicts(cwd, runId) {
     `Verdicts not found for verification run: ${runId}. The run may not be completed.`,
     `Could not read verdicts for verification run ${runId}`,
   );
+}
+
+export async function readRunContext(cwd, runId) {
+  const path = runContextPath(cwd, runId);
+  let text;
+  try {
+    text = await readFile(path, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw new VerificationError(
+      `Could not read workspace context for verification run ${runId}: ${error.message}`,
+      "RUN_CONTEXT_READ_FAILED",
+    );
+  }
+  try {
+    const data = JSON.parse(text);
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error("the file does not contain a JSON object");
+    }
+    return { text, data };
+  } catch (error) {
+    throw new VerificationError(
+      `Could not read workspace context for verification run ${runId}: ${error.message}`,
+      "RUN_CONTEXT_INVALID",
+    );
+  }
+}
+
+export async function listStoredRuns(cwd) {
+  let entries;
+  try {
+    entries = await readdir(verificationRunsDirectory(cwd), { withFileTypes: true });
+  } catch (error) {
+    if (error.code === "ENOENT") return { runs: [], unreadableRunIds: [] };
+    throw new VerificationError(
+      `Could not read verification runs: ${error.message}`,
+      "RUN_LIST_FAILED",
+    );
+  }
+  const directoryNames = entries
+    .filter((entry) => entry.isDirectory() && isValidRunId(entry.name))
+    .map((entry) => entry.name)
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  const runs = [];
+  const unreadableRunIds = [];
+  for (const runId of directoryNames) {
+    try {
+      const text = await readFile(runFilePath(cwd, runId), "utf8");
+      const data = JSON.parse(text);
+      if (
+        data &&
+        typeof data === "object" &&
+        !Array.isArray(data) &&
+        data.id === runId &&
+        data.schemaVersion === VERIFICATION_SCHEMA_VERSION
+      ) {
+        runs.push(data);
+      } else {
+        unreadableRunIds.push(runId);
+      }
+    } catch {
+      unreadableRunIds.push(runId);
+    }
+  }
+  return { runs, unreadableRunIds };
 }
 
 export async function loadApprovedRequirementSnapshot({ cwd, taskId }) {

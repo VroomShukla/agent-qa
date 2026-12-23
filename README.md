@@ -66,12 +66,13 @@ The project uses native JavaScript modules and Node's built-in test runner, so t
 - `agent-qa requirements validate <task-id>` validates a saved requirement set.
 - `agent-qa requirements approve <task-id>` approves a reviewed requirement set.
 - `agent-qa requirements status <task-id>` shows the current status.
-- `agent-qa verify plan <task-id>` creates a verification plan from the latest approved requirement set.
+- `agent-qa verify plan <task-id> [--from <run-id>]` creates a verification plan from the latest approved requirement set. Use `--from` to reuse compatible mappings from an earlier run.
 - `agent-qa verify discover [--json]` lists project test scripts and test files without running them.
 - `agent-qa verify map <run-id> <requirement-id> <criterion-number> <test-id>` maps a discovered test to one acceptance criterion.
 - `agent-qa verify browser map <run-id> <requirement-id> <criterion-number> <recipe.json>` maps a JSON browser recipe to one acceptance criterion.
 - `agent-qa verify run <run-id>` validates and runs a planned verification. Project test commands, browser checks, and managed development server commands need explicit permission.
-- `agent-qa verify show <run-id>` shows the plan, verdicts, and evidence references.
+- `agent-qa verify show <run-id>` shows the plan, verdicts, evidence references, workspace state, and Git change context.
+- `agent-qa verify completion <task-id> [--json]` checks independent task acceptance, evidence integrity, and workspace freshness without running project code.
 
 ## Original task capture
 
@@ -920,5 +921,111 @@ agent-qa verify browser map <run-id> REQ-003 1 password-reset-link.json
 7. Review the checks with `agent-qa verify show <run-id>`. For managed mode, `verify show` also prints the configured development server command and readiness timeout. Then run `agent-qa verify run <run-id>`. In managed mode, approve the development server prompt first, then approve each browser prompt. Use `--allow-server` for the configured managed server and `--allow-browser <check-id>` for a specific browser check if needed. Agent QA starts the demo app, runs the browser checks, and stops the demo app process tree when the run ends.
 
 8. Run `agent-qa verify show <run-id>` and open the JSON and Markdown reports in `.agent-qa/reports/`. With all checks approved, `REQ-001` and `REQ-002` can get `PASS`. `REQ-003` keeps `NEEDS REVIEW` because its approved requirement has a blocking ambiguity about the password reset destination, even when its browser assertion passes.
+
+## Independent task acceptance (Stage 6.4)
+
+Stage 6.4 adds independent task acceptance and stale-evidence protection. A passing verification run reports what the checks found when they ran. `agent-qa verify completion <task-id> [--json]` answers a separate question: does the current project satisfy every approved requirement, and can the evidence be trusted now?
+
+### What the completion check inspects
+
+`verify completion` is completely read-only. It never executes project code, tests, browsers, servers, or other commands that can change the project or verification records. It inspects:
+
+- The latest completed verification run for the task. Current workspace state is checked, never an earlier run's stale result.
+- The latest approved requirement set and the exact snapshot used by that run.
+- The run, plan, snapshot, verdicts, evidence index, evidence payloads, screenshots, and workspace context hashes.
+- Requirement verdicts, acceptance-criterion outcomes, unresolved material ambiguity, and manual-review requirements.
+- Workspace freshness: the fingerprint before and after verification, and the current workspace fingerprint.
+- Optional Git change context captured when verification started.
+
+### Completion results
+
+- `COMPLETE`: every approved requirement passed, every acceptance criterion has a passing verified outcome, there is no unresolved material ambiguity or manual-review requirement, all evidence and integrity hashes are valid, and the workspace was completely fingerprinted and is unchanged since verification.
+- `INCOMPLETE`: the latest completed run has a failing requirement.
+- `NEEDS REVIEW`: the latest completed run needs review, or completion cannot be confirmed because evidence, records, requirements, plans, snapshots, verdicts, workspace freshness, or expected files are invalid, missing, changed, tampered with, or incomplete.
+- `NOT TESTED`: there is no completed run yet, or the latest completed run did not test every requirement.
+
+The command exits with code `0` only for `COMPLETE` and `1` for the other results. Text output explains every non-COMPLETE result in a `Reasons` section. JSON output includes the result, explanation, reasons, latest run, evidence integrity, workspace freshness, and trace data.
+
+### Workspace fingerprinting
+
+Each run captures a workspace fingerprint before checks start and after checks and server cleanup finish. The fingerprint is a deterministic SHA-256 over included relative file paths, file types, sizes, and file hashes. Each workspace state also stores a metadata-only file inventory with relative paths, sizes, and SHA-256 hashes. Only hashes and metadata are stored, never source-file contents or secrets.
+
+The scan excludes `.agent-qa`, `.git`, dependencies such as `node_modules`, build outputs such as `dist` and `build`, caches, secret paths such as `.env`, credentials, and private keys, and symbolic links. Scan limits are explicit: `maxFiles: 5000`, `maxDepth: 12`, `maxFileBytes: 2 MiB`, and `maxTotalBytes: 64 MiB`. A scan that reaches a limit is recorded as incomplete and never supports `COMPLETE`.
+
+The run stores workspace state in `.agent-qa/verification-runs/<run-id>/context.json`. The completed run record stores its `contextFile` and SHA-256 `contextHash`. Existing verdicts and evidence IDs are not changed. Workspace context is stored outside the evidence index so old evidence numbering stays the same.
+
+### Git change context
+
+If the project is in a Git work tree, each run records the current commit, branch, and paths for changed, added, deleted, renamed, and untracked files. `.agent-qa` and sensitive paths are omitted. Only statuses and paths are stored; Agent QA never stores diff contents. If Git is not installed or the folder is not a Git repository, the context says it is unavailable. Unavailable Git information is optional context and never causes a verification failure by itself.
+
+### Traceability
+
+`verify completion` prints source prompts (original and follow-up prompts) and links each requirement to its source prompt, verdict, criterion results, explanations, and evidence IDs. It also shows Git changes captured during verification and whether the current workspace matches the verified workspace. JSON output carries the same traceability data in a structured form.
+
+### Backward compatibility and limitations
+
+- Older completed runs without a workspace fingerprint and context hash stay readable with `verify show`, but they never receive `COMPLETE`. Create a new plan and run for those tasks.
+- Workspace fingerprints cover only non-excluded project files within the fixed limits. Excluded files, secret paths, symbolic links, dependencies, build outputs, and caches can change without changing the fingerprint.
+- Fingerprints and hashes detect accidental or simple tampering with local records; they are not a security sandbox or a digital signature against an attacker who can rewrite every Agent QA file.
+- Git change context is optional and excludes `.agent-qa` and sensitive paths. It records paths, not diff contents, and may be truncated for very large change sets.
+- Only the latest completed run for the task is assessed. A newer failing run is not overridden by older passing evidence.
+- Completion does not run project code, tests, browsers, or servers. It checks the latest recorded evidence; it cannot prove behavior that was never tested.
+
+### Testing completion
+
+1. Run `npm run build` and `npm test`.
+2. In an initialized project with an approved requirement set, create and run a verification plan: `agent-qa verify plan <task-id>` then `agent-qa verify run <run-id>`.
+3. Run `agent-qa verify completion <task-id>` or `agent-qa verify completion <task-id> --json`.
+4. Change a project file after the run and run `agent-qa verify completion <task-id>` again. The result becomes `NEEDS REVIEW` because the current workspace no longer matches the verified workspace.
+
+## Change-aware re-verification (Stage 6.5)
+
+Stage 6.5 makes stale evidence easy to refresh without weakening acceptance rules. It adds metadata-only file inventories and `agent-qa verify plan <task-id> --from <run-id>`. The command creates a new planned run from an earlier valid run. It reuses compatible mappings and settings, but never reuses evidence, verdicts, reports, completion results, or permissions.
+
+### File-level change detection
+
+Each workspace state now records an inventory of included files with relative paths, sizes, and SHA-256 hashes. The inventory uses the same exclusions, secret-path filtering, symbolic-link skipping, and scan limits as the workspace fingerprint. It never stores file contents or secret values.
+
+When a new plan is made with `--from`, Agent QA compares the source run's verified inventory with a fresh workspace scan. It reports added, modified, and removed files. Lists are limited to 100 paths per change type, while the counts include every detected path. A scan that reaches a limit is reported as `incomplete`. A source run created by an older Agent QA version without an inventory reports file-level changes as `unavailable`. These conditions do not block plan creation, and the strict completion rules still apply to the new run.
+
+### Reuse a previous plan
+
+```sh
+agent-qa verify plan <task-id> --from <run-id>
+```
+
+`verify plan --from` requires a valid source run, plan, and requirement snapshot. The source run must use the latest approved requirement set, including the same version and content hash. Invalid plans, changed approved requirements, mismatched tasks, missing source runs, tampered completed plans, and invalid browser recipes are rejected. No new run is created when validation fails.
+
+The new run has a new run ID. It reuses:
+
+- File-inspection checks and manual-review assignments.
+- Project-test mappings after fresh test discovery. Tests are matched by test identity and command, not by old catalog IDs.
+- Browser recipes and browser check timeouts.
+- Browser settings, including base URL, timeout, server mode, and readiness timeout.
+- Test command timeouts and additional environment variable names. Environment values are never stored or reused.
+
+A project-test mapping is dropped when no newly discovered test has the same identity and command, or when the match is ambiguous. The new plan records why each mapping was preserved or dropped. If all tests for a criterion are dropped, the criterion falls back to the normal fresh planner assignment and the plan records the fallback method. `verify show` and both reports show the source run ID, source plan hash, preserved and dropped mappings, and file-level changes since the source run.
+
+### Strict fresh execution
+
+The new plan is only a plan. Every check must run again in the new run with fresh evidence and fresh before/after workspace scans. Permissions from the previous run are not stored in plans or run records. The user must grant permission again before a new project test, browser check, or managed server starts. Old runs, evidence, verdicts, and reports are never changed. `verify completion` remains read-only and checks only the latest completed run with the existing Stage 6.4 rules and outcomes.
+
+### Backward compatibility and limitations
+
+- Older runs without file inventories or workspace context remain readable and can be used as reuse sources. Their file-level change report is `unavailable`, but their valid plans and mappings can be reused.
+- Normal `verify plan <task-id>` plans keep their existing shape and behavior.
+- Existing plans, runs, evidence IDs, and completion rules are unchanged.
+- A changed shared file can affect any check. Change information is advisory; Stage 6.5 never skips or selectively reuses checks.
+- File inventories cover only non-excluded project files within the existing fingerprint limits. Secret paths, symbolic links, dependencies, build outputs, and caches remain excluded.
+- The source run must use the latest approved requirement set. Approve a new requirement set, then create a normal plan instead of reusing an incompatible source run.
+
+### Testing re-verification
+
+1. Run `npm run build` and `npm test`.
+2. Create and run a verification plan with mappings you want to reuse.
+3. Change a project file and run `agent-qa verify plan <task-id> --from <run-id>`.
+4. Review the source run, preserved mappings, dropped mappings, and added, modified, and removed files.
+5. Run `agent-qa verify run <new-run-id>` and grant permission again for each check you want to run.
+6. Run `agent-qa verify completion <task-id>` to check the fresh run.
 
 ## Integrations

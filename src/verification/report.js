@@ -37,6 +37,174 @@ const BROWSER_MANAGED_SERVER_LIMITATIONS = [
   "Development server commands run with the minimal environment allowlist and without secret environment variables. Server output is redacted and truncated.",
 ];
 
+const WORKSPACE_LIMITATIONS = [
+  "Workspace fingerprints cover only non-excluded project files within fixed limits. Workspace states also store metadata-only file inventories with relative paths, sizes, and hashes only, never file contents. Secret files, symbolic links, dependencies, build outputs, and caches are excluded and can change without changing the fingerprint or inventory.",
+  "Git change context is optional. It records paths and status codes only, not diff contents. It can be unavailable outside Git or when Git information cannot be read.",
+  "A passing verification run does not prove task completion. Run 'agent-qa verify completion <task-id>' to check freshness and integrity for task acceptance.",
+];
+
+const REVERIFICATION_LIMITATIONS = [
+  "Re-verification reuses only tested plan mappings and settings. It never reuses evidence, verdicts, reports, completion results, or permissions. Every check runs again in the new run.",
+  "File-level change lists come from metadata-only inventories and are limited to non-excluded files within workspace scan limits. Older source runs without an inventory report file changes as unavailable.",
+];
+
+function appendReverificationMarkdown(lines, derivedFrom, mappingReview) {
+  if (!derivedFrom || typeof derivedFrom !== "object") return;
+  lines.push("## Re-verification source", "");
+  lines.push(
+    `- **Source run:** \`${derivedFrom.sourceRunId ?? "unknown"}\``,
+    `- **Source plan hash:** \`${derivedFrom.sourcePlanHash ?? "unknown"}\``,
+  );
+  const preserved = Array.isArray(mappingReview?.preserved) ? mappingReview.preserved : [];
+  const dropped = Array.isArray(mappingReview?.dropped) ? mappingReview.dropped : [];
+  lines.push(
+    `- **Preserved mappings:** ${preserved.length}`,
+    `- **Dropped mappings:** ${dropped.length}`,
+  );
+  for (const entry of preserved) {
+    const testDetail =
+      typeof entry.testId === "string"
+        ? `; test ${entry.sourceTestId ?? "unknown"} -> ${entry.testId}`
+        : "";
+    lines.push(
+      `  - Preserved ${entry.requirementId} criterion ${Number.isInteger(entry.criterionIndex) ? entry.criterionIndex + 1 : "unknown"} (${entry.method}${testDetail}): ${entry.reason}`,
+    );
+  }
+  for (const entry of dropped) {
+    const testDetail =
+      typeof entry.sourceTestId === "string" ? `; test ${entry.sourceTestId}` : "";
+    const fallback = entry.fallbackMethod ? ` Criterion falls back to ${entry.fallbackMethod}.` : "";
+    lines.push(
+      `  - Dropped ${entry.requirementId} criterion ${Number.isInteger(entry.criterionIndex) ? entry.criterionIndex + 1 : "unknown"} (${entry.method}${testDetail}): ${entry.reason}${fallback}`,
+    );
+  }
+
+  const changes = derivedFrom.workspaceChanges;
+  lines.push("", "### File-level changes since the source run", "");
+  if (!changes || typeof changes !== "object") {
+    lines.push("File-level changes were not recorded.", "");
+    return;
+  }
+  const counts = changes.counts ?? {};
+  if (changes.status === "available") {
+    lines.push(
+      `- **Status:** available`,
+      `- **Added:** ${counts.added ?? 0}`,
+      `- **Modified:** ${counts.modified ?? 0}`,
+      `- **Removed:** ${counts.removed ?? 0}`,
+      `- **Unchanged:** ${counts.unchanged ?? 0}`,
+      `- **Truncated:** ${changes.truncated ? "yes" : "no"}`,
+    );
+  } else if (changes.status === "incomplete") {
+    lines.push(
+      `- **Status:** incomplete (added ${counts.added ?? 0}, modified ${counts.modified ?? 0}, removed ${counts.removed ?? 0}; lists may be partial)`,
+    );
+  } else {
+    lines.push("- **Status:** unavailable");
+  }
+  for (const reason of Array.isArray(changes.reasons) ? changes.reasons : []) {
+    lines.push(`  - Reason: ${reason}`);
+  }
+  const pushPaths = (label, items) => {
+    if (!Array.isArray(items) || items.length === 0) return;
+    lines.push(`- **${label}:**`);
+    for (const item of items) lines.push(`  - \`${String(item).replace(/`/g, "'")}\``);
+  };
+  if (changes.status !== "unavailable") {
+    pushPaths("Added files", changes.added);
+    pushPaths("Modified files", changes.modified);
+    pushPaths("Removed files", changes.removed);
+  }
+  lines.push("", "No file contents were stored.", "");
+}
+
+function appendWorkspaceContextMarkdown(lines, workspace, gitChanges, contextHash) {
+  lines.push("## Workspace verification state", "");
+  if (!workspace || typeof workspace !== "object") {
+    lines.push("No workspace state was recorded for this run.", "");
+  } else {
+    lines.push(
+      `- **Fingerprint algorithm:** ${workspace.algorithm ?? "unknown"}`,
+      `- **Context SHA-256:** ${contextHash ?? "unknown"}`,
+    );
+    const stateEntries = [
+      ["Before verification", workspace.before],
+      ["After verification", workspace.after],
+    ];
+    for (const [label, state] of stateEntries) {
+      if (!state || typeof state !== "object") {
+        lines.push(`- **${label}:** unavailable.`);
+        continue;
+      }
+      lines.push(
+        `- **${label}:** \`${state.fingerprint ?? "unknown"}\` (${state.complete ? "complete" : "incomplete"}; files: ${state.files ?? 0}; bytes hashed: ${state.bytesHashed ?? 0}; limits: \`${JSON.stringify(state.limits ?? {})}\`).`,
+      );
+      if (Array.isArray(state.incompleteReasons) && state.incompleteReasons.length > 0) {
+        lines.push(`  - Incomplete reasons: ${state.incompleteReasons.join(", ")}`);
+      }
+      const excluded = state.excluded ?? {};
+      lines.push(
+        `  - Excluded entries: directories ${excluded.directories ?? 0}, symbolic links ${excluded.symlinks ?? 0}, secret paths ${excluded.secretPaths ?? 0}, oversized files ${excluded.oversizedFiles ?? 0}, unreadable ${excluded.unreadableEntries ?? 0}.`,
+      );
+    }
+    lines.push(`- **Stable during run:** ${workspace.stable ? "yes" : "no"}`);
+    lines.push(`- **Changed during run:** ${workspace.changedDuringRun ? "yes" : "no"}`);
+    if (workspace.beforeError) lines.push(`- **Before error:** ${workspace.beforeError}`);
+    if (workspace.afterError) lines.push(`- **After error:** ${workspace.afterError}`);
+    lines.push("");
+  }
+
+  lines.push("## Git changes at verification time", "");
+  if (!gitChanges || typeof gitChanges !== "object") {
+    lines.push("No Git change context was recorded for this run.", "");
+    return;
+  }
+  if (!gitChanges.available) {
+    lines.push(`- **Available:** no (${gitChanges.reason ?? "Git information is not available."})`);
+    if (gitChanges.commit) lines.push(`- **Commit:** \`${gitChanges.commit}\``);
+    if (gitChanges.branch) lines.push(`- **Branch:** \`${gitChanges.branch}\``);
+    lines.push("");
+    return;
+  }
+  lines.push(
+    `- **Available:** yes`,
+    `- **Commit:** ${gitChanges.commit ? `\`${gitChanges.commit}\`` : "none"}`,
+    `- **Branch:** ${gitChanges.branch ? `\`${gitChanges.branch}\`` : gitChanges.detached ? "detached HEAD" : "unknown"}`,
+    `- **Changed paths:** ${gitChanges.counts?.changed ?? 0}`,
+    `- **Added paths:** ${gitChanges.counts?.added ?? 0}`,
+    `- **Deleted paths:** ${gitChanges.counts?.deleted ?? 0}`,
+    `- **Renamed paths:** ${gitChanges.counts?.renamed ?? 0}`,
+    `- **Untracked paths:** ${gitChanges.counts?.untracked ?? 0}`,
+    `- **Truncated:** ${gitChanges.truncated ? "yes" : "no"}`,
+    `- **Sensitive paths omitted:** ${gitChanges.sensitiveSkipped ?? 0}`,
+    `- **Agent QA paths omitted:** ${gitChanges.agentQaExcluded ?? 0}`,
+    "- No diff contents were stored.",
+  );
+  const pushPaths = (label, items) => {
+    if (!Array.isArray(items) || items.length === 0) {
+      lines.push(`- **${label}:** none.`);
+      return;
+    }
+    lines.push(`- **${label}:**`);
+    for (const item of items) lines.push(`  - \`${String(item).replace(/`/g, "'")}\``);
+  };
+  pushPaths("Changed", gitChanges.changed);
+  pushPaths("Added", gitChanges.added);
+  pushPaths("Deleted", gitChanges.deleted);
+  if (Array.isArray(gitChanges.renamed) && gitChanges.renamed.length > 0) {
+    lines.push("- **Renamed:**");
+    for (const item of gitChanges.renamed) {
+      lines.push(
+        `  - \`${String(item.from ?? "unknown").replace(/`/g, "'")}\` -> \`${String(item.path ?? "unknown").replace(/`/g, "'")}\``,
+      );
+    }
+  } else {
+    lines.push("- **Renamed:** none.");
+  }
+  pushPaths("Untracked", gitChanges.untracked);
+  lines.push("");
+}
+
 function relativeArtifacts(runId) {
   return {
     runFile: `.agent-qa/verification-runs/${runId}/run.json`,
@@ -518,12 +686,20 @@ export function buildVerificationReport({
   verdictsDocument,
   evidenceBundle,
   planHash,
+  context = null,
+  contextHash = null,
   generatedAt = new Date().toISOString(),
 }) {
   const artifacts = relativeArtifacts(run.id);
   const projectTests = projectTestEvidenceDetails(evidenceBundle);
   const browser = browserEvidenceDetails(evidenceBundle);
   const server = serverEvidenceDetails(evidenceBundle);
+  const snapshotById = new Map(
+    (Array.isArray(snapshot?.requirements) ? snapshot.requirements : []).map((requirement) => [
+      requirement.id,
+      requirement,
+    ]),
+  );
   const baseLimitations =
     projectTests.commands.length > 0
       ? PROJECT_TEST_LIMITATIONS
@@ -534,8 +710,8 @@ export function buildVerificationReport({
   const browserLimitations = usesManagedServer
     ? [...BROWSER_BASE_LIMITATIONS, ...BROWSER_MANAGED_SERVER_LIMITATIONS]
     : [...BROWSER_BASE_LIMITATIONS, ...BROWSER_EXISTING_SERVER_LIMITATIONS];
-  const limitations =
-    browser.checks.length > 0
+  const limitations = [
+    ...(browser.checks.length > 0
       ? [
           ...baseLimitations.filter(
             (item) =>
@@ -545,7 +721,10 @@ export function buildVerificationReport({
           ),
           ...browserLimitations,
         ]
-      : baseLimitations;
+      : baseLimitations),
+    ...WORKSPACE_LIMITATIONS,
+    ...(plan.derivedFrom ? REVERIFICATION_LIMITATIONS : []),
+  ];
   const report = redactDeep({
     schemaVersion: VERIFICATION_SCHEMA_VERSION,
     reportType: "agent-qa-verification-report",
@@ -561,11 +740,13 @@ export function buildVerificationReport({
       approvalRecord: run.requirementSet.approvalRecord,
     },
     planHash,
+    contextHash: contextHash ?? null,
     overallResult: verdictsDocument.overallResult,
     summary: verdictsDocument.summary,
     requirements: verdictsDocument.verdicts.map((verdict) => ({
       requirementId: verdict.requirementId,
       description: verdict.description,
+      source: snapshotById.get(verdict.requirementId)?.source ?? null,
       method: verdict.method,
       verdict: verdict.verdict,
       explanation: verdict.explanation,
@@ -578,6 +759,10 @@ export function buildVerificationReport({
     projectTests,
     browser,
     server,
+    workspace: context?.workspace ?? null,
+    gitChanges: context?.gitChanges ?? null,
+    derivedFrom: plan.derivedFrom ?? null,
+    mappingReview: plan.mappingReview ?? null,
     artifacts,
     limitations,
     planSummary: {
@@ -607,9 +792,9 @@ export function buildVerificationReport({
     `- NOT TESTED: ${report.summary.notTested}`,
     `- Total requirements: ${report.summary.total}`,
     "",
-    "## Requirement verdicts",
-    "",
   ];
+  appendReverificationMarkdown(lines, report.derivedFrom, report.mappingReview);
+  lines.push("## Requirement verdicts", "");
 
   if (report.requirements.length === 0) {
     lines.push("No requirements were present.", "");
@@ -621,6 +806,20 @@ export function buildVerificationReport({
       "",
       `- **Method:** ${requirement.method}`,
       `- **Explanation:** ${requirement.explanation}`,
+    );
+    if (requirement.source && typeof requirement.source === "object") {
+      const sourceLabel =
+        requirement.source.type === "follow-up"
+          ? `follow-up ${requirement.source.followUpIndex ?? "?"}`
+          : "original prompt";
+      const quote = String(requirement.source.quote ?? "")
+        .replace(/\s+/g, " ")
+        .trim();
+      lines.push(
+        `- **Source:** ${sourceLabel} (prompt ${requirement.source.promptId ?? "unknown"})${quote ? `: "${quote}"` : ""}`,
+      );
+    }
+    lines.push(
       "",
       "**Acceptance criteria:**",
       "",
@@ -806,6 +1005,12 @@ export function buildVerificationReport({
 
   appendBrowserEvidenceMarkdown(lines, report.browser, run.id);
   appendServerEvidenceMarkdown(lines, report.server, run.id);
+  appendWorkspaceContextMarkdown(
+    lines,
+    report.workspace,
+    report.gitChanges,
+    report.contextHash,
+  );
 
   lines.push(
     "## Scope and limitations",

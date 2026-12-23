@@ -39,16 +39,20 @@ import {
   startDevelopmentServer as startDevelopmentServerDefault,
 } from "./server/lifecycle.js";
 import { buildVerificationReport } from "./report.js";
+import { redactDeep } from "./redact.js";
 import {
+  RUN_CONTEXT_FILE,
   RUN_PLAN_FILE,
   RUN_SNAPSHOT_FILE,
   RUN_VERDICTS_FILE,
   createRunDirectory,
   loadApprovedRequirementSnapshot,
   newRunId,
+  readRunContext,
   readRunPlan,
   readVerificationRun,
   reportsDirectory,
+  runContextPath,
   runDirectory,
   runEvidenceIndexPath,
   runFilePath,
@@ -60,6 +64,16 @@ import {
   writeJsonExclusive,
   writeTextExclusive,
 } from "./store.js";
+import { buildReusedPlan } from "./reverification.js";
+import { collectGitChangeContext } from "./workspace/git-changes.js";
+import {
+  WORKSPACE_FINGERPRINT_ALGORITHM,
+  WORKSPACE_SNAPSHOT_LIMITS,
+  collectWorkspaceState,
+  compareWorkspaceInventories,
+  unavailableWorkspaceChanges,
+  workspaceStatesEqualAndComplete,
+} from "./workspace/snapshot.js";
 import {
   combineCheckOutcomes,
   evaluateRequirement,
@@ -203,11 +217,182 @@ async function requireInitialized(cwd) {
   return config;
 }
 
+async function loadSourceRunForReuse({
+  cwd,
+  taskId,
+  sourceRunId,
+  latestSnapshot,
+}) {
+  const sourceRun = await readVerificationRun(cwd, sourceRunId);
+  if (sourceRun.taskId !== taskId) {
+    throw new VerificationError(
+      `Verification run ${sourceRunId} belongs to task ${sourceRun.taskId}, not task ${taskId}.`,
+      "SOURCE_RUN_TASK_MISMATCH",
+    );
+  }
+  if (
+    sourceRun.status !== VERIFICATION_RUN_STATUS.PLANNED &&
+    sourceRun.status !== VERIFICATION_RUN_STATUS.COMPLETED
+  ) {
+    throw new VerificationError(
+      `Verification run ${sourceRunId} has an unknown status and cannot be reused.`,
+      "SOURCE_RUN_INVALID",
+    );
+  }
+  const sourceRequirementSet =
+    sourceRun.requirementSet && typeof sourceRun.requirementSet === "object"
+      ? sourceRun.requirementSet
+      : null;
+  if (!sourceRequirementSet) {
+    throw new VerificationError(
+      `Verification run ${sourceRunId} has no valid requirement set record.`,
+      "SOURCE_RUN_INVALID",
+    );
+  }
+
+  let sourceSnapshotText;
+  try {
+    sourceSnapshotText = await readFile(runSnapshotPath(cwd, sourceRunId), "utf8");
+  } catch (error) {
+    throw new VerificationError(
+      `Could not read the requirement snapshot for source run ${sourceRunId}: ${error.code ?? "read error"}`,
+      "SOURCE_SNAPSHOT_READ_FAILED",
+    );
+  }
+  if (computeRequirementSetHash(sourceSnapshotText) !== sourceRequirementSet.contentHash) {
+    throw new VerificationError(
+      `The requirement snapshot for source run ${sourceRunId} does not match its recorded hash.`,
+      "SOURCE_SNAPSHOT_HASH_MISMATCH",
+    );
+  }
+  let sourceSnapshot;
+  try {
+    sourceSnapshot = JSON.parse(sourceSnapshotText);
+  } catch {
+    throw new VerificationError(
+      `The requirement snapshot for source run ${sourceRunId} is not valid JSON.`,
+      "SOURCE_SNAPSHOT_INVALID",
+    );
+  }
+  const snapshotValidation = validateRequirementSet(sourceSnapshot, {
+    task: latestSnapshot.task,
+  });
+  if (!snapshotValidation.valid) {
+    throw new VerificationError(
+      `The requirement snapshot for source run ${sourceRunId} is not valid: ${snapshotValidation.errors
+        .slice(0, 3)
+        .join(" ")}`,
+      "SOURCE_SNAPSHOT_INVALID",
+    );
+  }
+  if (
+    sourceRequirementSet.taskId !== taskId ||
+    sourceRequirementSet.version !== sourceSnapshot.version ||
+    sourceSnapshot.taskId !== taskId
+  ) {
+    throw new VerificationError(
+      `The requirement snapshot for source run ${sourceRunId} does not match the source run record.`,
+      "SOURCE_SNAPSHOT_INVALID",
+    );
+  }
+  if (
+    sourceRequirementSet.version !== latestSnapshot.version ||
+    sourceRequirementSet.contentHash !== latestSnapshot.contentHash
+  ) {
+    throw new VerificationError(
+      `Source run ${sourceRunId} used requirement set v${sourceRequirementSet.version}, but the latest approved requirement set is v${latestSnapshot.version}. Only a source run with the latest approved requirements can be reused. Create a new plan with 'agent-qa verify plan ${taskId}'.`,
+      "SOURCE_REQUIREMENTS_INCOMPATIBLE",
+    );
+  }
+
+  let sourcePlanText;
+  try {
+    ({ text: sourcePlanText } = await readRunPlan(cwd, sourceRunId));
+  } catch (error) {
+    if (error instanceof VerificationError) throw error;
+    throw new VerificationError(
+      `Could not read the plan for source run ${sourceRunId}.`,
+      "SOURCE_PLAN_READ_FAILED",
+    );
+  }
+  const sourcePlanHash = computeRequirementSetHash(sourcePlanText);
+  if (sourceRun.planHash && sourceRun.planHash !== sourcePlanHash) {
+    throw new VerificationError(
+      `The plan file for source run ${sourceRunId} does not match the plan hash recorded by the run.`,
+      "SOURCE_PLAN_INVALID",
+    );
+  }
+  let sourcePlan;
+  try {
+    sourcePlan = JSON.parse(sourcePlanText);
+  } catch {
+    throw new VerificationError(
+      `The plan for source run ${sourceRunId} is not valid JSON.`,
+      "SOURCE_PLAN_INVALID",
+    );
+  }
+  const sourcePlanValidation = validatePlan(sourcePlan, {
+    runId: sourceRunId,
+    taskId,
+    snapshot: sourceSnapshot,
+    contentHash: sourceRequirementSet.contentHash,
+  });
+  if (!sourcePlanValidation.valid) {
+    throw new VerificationError(
+      `The source plan for run ${sourceRunId} is not valid: ${sourcePlanValidation.errors
+        .slice(0, 5)
+        .join(" ")}${sourcePlanValidation.errors.length > 5 ? ` (${sourcePlanValidation.errors.length - 5} more errors)` : ""}`,
+      "SOURCE_PLAN_INVALID",
+    );
+  }
+  return { sourceRun, sourcePlan, sourcePlanHash };
+}
+
+async function collectReuseWorkspaceChanges({ cwd, sourceRun }) {
+  let contextResult;
+  try {
+    contextResult = await readRunContext(cwd, sourceRun.id);
+  } catch (error) {
+    return unavailableWorkspaceChanges(
+      `The source run workspace context could not be read (${error.message}).`,
+    );
+  }
+  if (!contextResult) {
+    return unavailableWorkspaceChanges(
+      "The source run has no workspace context file. It may have been created by an older Agent QA version.",
+    );
+  }
+  if (
+    typeof sourceRun.contextHash !== "string" ||
+    !/^[a-f0-9]{64}$/.test(sourceRun.contextHash)
+  ) {
+    return unavailableWorkspaceChanges(
+      "The source run has no workspace context hash. It may have been created by an older Agent QA version.",
+    );
+  }
+  if (computeRequirementSetHash(contextResult.text) !== sourceRun.contextHash) {
+    return unavailableWorkspaceChanges(
+      "The source run workspace context hash does not match the source run record, so file-level changes cannot be confirmed.",
+    );
+  }
+  const verifiedAfter = contextResult.data?.workspace?.after;
+  let currentState;
+  try {
+    currentState = await collectWorkspaceState({ cwd: resolve(cwd) });
+  } catch (error) {
+    return unavailableWorkspaceChanges(
+      `The current workspace could not be scanned (${error.message}).`,
+    );
+  }
+  return compareWorkspaceInventories(verifiedAfter, currentState);
+}
+
 export async function createVerificationPlan({
   cwd,
   taskId,
   config = null,
   now = () => new Date(),
+  fromRunId = null,
 }) {
   const projectConfig = config ?? (await requireInitialized(cwd));
   if (!projectConfig) {
@@ -217,18 +402,47 @@ export async function createVerificationPlan({
     );
   }
   const snapshot = await loadApprovedRequirementSnapshot({ cwd, taskId });
+  const reuse =
+    fromRunId === null || fromRunId === undefined
+      ? null
+      : await loadSourceRunForReuse({
+          cwd,
+          taskId,
+          sourceRunId: fromRunId,
+          latestSnapshot: snapshot,
+        });
   const projectRoot = resolve(cwd);
   const testDiscovery = await discoverProjectTests({ cwd: projectRoot });
   const runId = newRunId();
   const createdAt = toIso(now);
-  const plan = buildPlan({
-    runId,
-    taskId,
-    set: snapshot.set,
-    contentHash: snapshot.contentHash,
-    generatedAt: createdAt,
-    testDiscovery,
-  });
+  let plan;
+  if (reuse) {
+    const workspaceChanges = await collectReuseWorkspaceChanges({
+      cwd,
+      sourceRun: reuse.sourceRun,
+    });
+    plan = buildReusedPlan({
+      runId,
+      taskId,
+      snapshot: snapshot.set,
+      contentHash: snapshot.contentHash,
+      sourcePlan: reuse.sourcePlan,
+      sourcePlanHash: reuse.sourcePlanHash,
+      sourceRunId: fromRunId,
+      testDiscovery,
+      workspaceChanges,
+      generatedAt: createdAt,
+    });
+  } else {
+    plan = buildPlan({
+      runId,
+      taskId,
+      set: snapshot.set,
+      contentHash: snapshot.contentHash,
+      generatedAt: createdAt,
+      testDiscovery,
+    });
+  }
   const planValidation = validatePlan(plan, {
     runId,
     taskId,
@@ -263,6 +477,14 @@ export async function createVerificationPlan({
         approvalRecord: snapshot.approvalRecord,
         snapshotFile: RUN_SNAPSHOT_FILE,
       },
+      ...(reuse
+        ? {
+            derivedFrom: {
+              sourceRunId: fromRunId,
+              sourcePlanHash: reuse.sourcePlanHash,
+            },
+          }
+        : {}),
       planFile: RUN_PLAN_FILE,
       planHash: null,
       verdictsFile: null,
@@ -675,6 +897,8 @@ async function confirmSnapshotApproval(cwd, run, snapshot) {
   }
 }
 
+export { evaluateTaskCompletion } from "./acceptance.js";
+
 export async function executeVerificationRun({
   cwd,
   runId,
@@ -706,6 +930,7 @@ export async function executeVerificationRun({
   const priorOutputs = [
     evidenceDirectory(cwd, runId),
     runEvidenceIndexPath(cwd, runId),
+    runContextPath(cwd, runId),
     runVerdictsPath(cwd, runId),
     runReportPath(cwd, runId, "json"),
     runReportPath(cwd, runId, "md"),
@@ -773,8 +998,37 @@ export async function executeVerificationRun({
     );
   }
 
-  const evidenceStore = await createEvidenceStore({ cwd, runId, now });
   const rootDirectory = resolve(cwd);
+  let workspaceBefore = null;
+  let workspaceBeforeError = null;
+  try {
+    workspaceBefore = await collectWorkspaceState({ cwd: rootDirectory });
+  } catch (error) {
+    workspaceBeforeError = error?.message ?? "The workspace state could not be collected.";
+  }
+  let gitChanges;
+  try {
+    gitChanges = await collectGitChangeContext({ cwd: rootDirectory, env });
+  } catch {
+    gitChanges = {
+      available: false,
+      capturedAt: toIso(now),
+      reason: "Git information is not available for this folder.",
+      commit: null,
+      branch: null,
+      detached: false,
+      changed: [],
+      added: [],
+      deleted: [],
+      renamed: [],
+      untracked: [],
+      counts: { changed: 0, added: 0, deleted: 0, renamed: 0, untracked: 0 },
+      truncated: false,
+      sensitiveSkipped: 0,
+      agentQaExcluded: 0,
+    };
+  }
+  const evidenceStore = await createEvidenceStore({ cwd, runId, now });
   const browserSection =
     plan.browser && typeof plan.browser === "object" && !Array.isArray(plan.browser)
       ? plan.browser
@@ -1367,6 +1621,40 @@ export async function executeVerificationRun({
     }
   }
 
+  let workspaceAfter = null;
+  let workspaceAfterError = null;
+  try {
+    workspaceAfter = await collectWorkspaceState({ cwd: rootDirectory });
+  } catch (error) {
+    workspaceAfterError = error?.message ?? "The workspace state could not be collected.";
+  }
+  const workspaceStable =
+    workspaceBefore && workspaceAfter
+      ? workspaceStatesEqualAndComplete(workspaceBefore, workspaceAfter)
+      : false;
+  const completedAt = toIso(now);
+  const context = {
+    schemaVersion: VERIFICATION_SCHEMA_VERSION,
+    runId,
+    taskId: run.taskId,
+    createdAt: completedAt,
+    workspace: {
+      algorithm: workspaceBefore?.algorithm ?? WORKSPACE_FINGERPRINT_ALGORITHM,
+      limits: workspaceBefore?.limits ?? WORKSPACE_SNAPSHOT_LIMITS,
+      before: workspaceBefore,
+      after: workspaceAfter,
+      stable: workspaceStable,
+      changedDuringRun: !workspaceStable,
+      ...(workspaceBeforeError ? { beforeError: workspaceBeforeError } : {}),
+      ...(workspaceAfterError ? { afterError: workspaceAfterError } : {}),
+    },
+    gitChanges,
+  };
+  const safeContext = redactDeep(context);
+  const contextText = serializeJson(safeContext);
+  await writeTextExclusive(runContextPath(cwd, runId), contextText);
+  const contextHash = computeRequirementSetHash(contextText);
+
   const verdicts = requirementEvaluations.map(({ requirement, planRequirement, criteriaResults }) =>
     evaluateRequirement({
       requirement,
@@ -1377,8 +1665,8 @@ export async function executeVerificationRun({
   );
 
   const evidenceIndex = await evidenceStore.writeIndex();
+  const evidenceIndexHash = computeRequirementSetHash(serializeJson(evidenceIndex));
   const evidenceBundle = { ...evidenceStore.bundle(), index: evidenceIndex };
-  const completedAt = toIso(now);
   const overallResult = overallResultFromVerdicts(verdicts);
   const summary = summarizeVerdicts(verdicts);
   const verdictsDocument = {
@@ -1411,6 +1699,8 @@ export async function executeVerificationRun({
     verdictsDocument,
     evidenceBundle,
     planHash,
+    context: safeContext,
+    contextHash,
     generatedAt: completedAt,
   });
   await writeTextExclusive(reportPaths.json, serializeJson(report));
@@ -1422,6 +1712,9 @@ export async function executeVerificationRun({
     completedAt,
     status: VERIFICATION_RUN_STATUS.COMPLETED,
     planHash,
+    contextFile: RUN_CONTEXT_FILE,
+    contextHash,
+    evidenceIndexHash,
     verdictsFile: RUN_VERDICTS_FILE,
     evidenceIndexFile: `.agent-qa/evidence/${runId}/index.json`,
     reports: {
@@ -1440,6 +1733,7 @@ export async function executeVerificationRun({
     report,
     markdown,
     reportPaths,
+    context: safeContext,
     runDirectory: runDirectory(cwd, runId),
   };
 }

@@ -17,6 +17,7 @@ import { VERIFICATION_RUN_STATUS, VERIFICATION_METHODS } from "./constants.js";
 import { verifyEvidenceIntegrity } from "./evidence.js";
 import { VerificationError } from "./errors.js";
 import { discoverProjectTests } from "./project-tests/discovery.js";
+import { evaluateTaskCompletion } from "./acceptance.js";
 import {
   createVerificationPlan,
   executeVerificationRun,
@@ -24,9 +25,11 @@ import {
   mapProjectTest,
 } from "./service.js";
 import {
+  readRunContext,
   readRunPlan,
   readRunVerdicts,
   readVerificationRun,
+  runContextPath,
   runEvidenceIndexPath,
   runFilePath,
   runPlanPath,
@@ -37,7 +40,9 @@ import {
 export const verificationHelpText = `Usage: agent-qa verify <command>
 
 Commands:
-  plan <task-id>     Plan verification for the latest approved requirement set
+  plan <task-id> [--from <run-id>]
+                     Plan verification for the latest approved requirement set
+                     (optionally reuse mappings from an earlier run)
   map <run-id> <requirement-id> <criterion-number> <test-id> [options]
                      Map a discovered project test to one acceptance criterion
                      Options: --timeout <ms>, --env <NAME> (repeatable)
@@ -46,6 +51,8 @@ Commands:
   run <run-id> [--allow-test <check-id> ...] [--allow-browser <check-id> ...] [--allow-server]
                      Validate and run a planned verification
   show <run-id>      Show a verification run and its verdicts
+  completion <task-id> [--json]
+                     Check whether the task is complete and its evidence is fresh (read-only)
   discover [--json]  List project test scripts and test files (read-only)
 
 Methods:
@@ -65,6 +72,8 @@ const BROWSER_MAP_USAGE =
   "Usage: agent-qa verify browser map <run-id> <requirement-id> <criterion-number> <recipe.json> [--timeout <ms>]\n";
 const RUN_USAGE =
   "Usage: agent-qa verify run <run-id> [--allow-test <check-id> ...] [--allow-browser <check-id> ...] [--allow-server]\n";
+const COMPLETION_USAGE = "Usage: agent-qa verify completion <task-id> [--json]\n";
+const PLAN_USAGE = "Usage: agent-qa verify plan <task-id> [--from <run-id>]\n";
 
 async function requireInitialized(cwd) {
   let config;
@@ -279,6 +288,106 @@ function parseMapArgs(args) {
     timeoutMs,
     additionalEnv,
   };
+}
+
+function parsePlanArgs(args) {
+  let taskId = null;
+  let fromRunId = null;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--from") {
+      const value = args[index + 1];
+      if (!value || value.startsWith("--") || fromRunId !== null) return { error: PLAN_USAGE };
+      fromRunId = value;
+      index += 1;
+    } else if (arg.startsWith("--")) {
+      return { error: PLAN_USAGE };
+    } else if (taskId === null) {
+      taskId = arg;
+    } else {
+      return { error: PLAN_USAGE };
+    }
+  }
+  if (!taskId) return { error: PLAN_USAGE };
+  return { taskId, fromRunId };
+}
+
+function printReuseWorkspaceChanges(lines, changes, indent = "  ") {
+  if (!changes || typeof changes !== "object") {
+    lines.push(`${indent}Workspace changes since source run: not recorded.`);
+    return;
+  }
+  const counts = changes.counts ?? {};
+  if (changes.status === "available") {
+    lines.push(
+      `${indent}Workspace changes since source run: added ${counts.added ?? 0}, modified ${counts.modified ?? 0}, removed ${counts.removed ?? 0}, unchanged ${counts.unchanged ?? 0}.`,
+    );
+  } else if (changes.status === "incomplete") {
+    lines.push(
+      `${indent}Workspace changes since source run: incomplete (added ${counts.added ?? 0}, modified ${counts.modified ?? 0}, removed ${counts.removed ?? 0}).`,
+    );
+  } else {
+    lines.push(`${indent}Workspace changes since source run: unavailable.`);
+  }
+  for (const reason of Array.isArray(changes.reasons) ? changes.reasons : []) {
+    lines.push(`${indent}  Reason: ${reason}`);
+  }
+  if (changes.status !== "unavailable") {
+    const pushPaths = (label, items) => {
+      if (!Array.isArray(items) || items.length === 0) return;
+      lines.push(`${indent}  ${label}:`);
+      for (const item of items) lines.push(`${indent}    - ${item}`);
+    };
+    pushPaths("Added files", changes.added);
+    pushPaths("Modified files", changes.modified);
+    pushPaths("Removed files", changes.removed);
+    if (changes.truncated) {
+      lines.push(
+        `${indent}  The list is truncated to ${changes.limits?.maxListedPaths ?? "the configured limit"} paths per change type. Counts include every detected path.`,
+      );
+    }
+  }
+  lines.push(`${indent}No file contents were stored.`);
+}
+
+function printReuseTrace(lines, plan) {
+  const source = plan?.derivedFrom;
+  if (!source || typeof source !== "object") return;
+  lines.push("", "Re-verification source:");
+  lines.push(`  Source run: ${source.sourceRunId ?? "unknown"}`);
+  lines.push(`  Source plan hash: ${source.sourcePlanHash ?? "unknown"}`);
+  const review =
+    plan.mappingReview && typeof plan.mappingReview === "object" ? plan.mappingReview : {};
+  const preserved = Array.isArray(review.preserved) ? review.preserved : [];
+  const dropped = Array.isArray(review.dropped) ? review.dropped : [];
+  lines.push(`  Preserved mappings: ${preserved.length}`);
+  for (const entry of preserved) {
+    const label = `${entry.requirementId ?? "unknown"} criterion ${
+      Number.isInteger(entry.criterionIndex) ? entry.criterionIndex + 1 : "unknown"
+    } (${entry.method ?? "unknown"})`;
+    const testDetail =
+      typeof entry.testId === "string"
+        ? ` - test ${entry.sourceTestId ?? "unknown"} -> ${entry.testId}`
+        : "";
+    lines.push(
+      `    - ${label}${testDetail}: ${entry.reason ?? "Mapping was preserved."}`,
+    );
+  }
+  lines.push(`  Dropped mappings: ${dropped.length}`);
+  for (const entry of dropped) {
+    const label = `${entry.requirementId ?? "unknown"} criterion ${
+      Number.isInteger(entry.criterionIndex) ? entry.criterionIndex + 1 : "unknown"
+    } (${entry.method ?? "unknown"})`;
+    const testDetail =
+      typeof entry.sourceTestId === "string" ? ` - test ${entry.sourceTestId}` : "";
+    const fallback = entry.fallbackMethod
+      ? ` Criterion falls back to ${entry.fallbackMethod}.`
+      : "";
+    lines.push(
+      `    - ${label}${testDetail}: ${entry.reason ?? "Mapping was dropped."}${fallback}`,
+    );
+  }
+  printReuseWorkspaceChanges(lines, source.workspaceChanges, "  ");
 }
 
 export function parseRunArgs(args) {
@@ -645,10 +754,10 @@ async function runMapCommand({ args, cwd, output, errorOutput }) {
   }
 }
 
-async function runPlanCommand({ taskId, cwd, output, errorOutput }) {
+async function runPlanCommand({ taskId, fromRunId = null, cwd, output, errorOutput }) {
   try {
     await requireInitialized(cwd);
-    const result = await createVerificationPlan({ cwd, taskId });
+    const result = await createVerificationPlan({ cwd, taskId, fromRunId });
     const counts = countMethods(result.plan);
     const criteriaTotal = result.plan.requirements.reduce(
       (total, requirement) => total + requirement.criteria.length,
@@ -667,6 +776,11 @@ async function runPlanCommand({ taskId, cwd, output, errorOutput }) {
     );
     output.write(`Plan: ${result.planPath}\n`);
     output.write(`Snapshot: ${result.snapshotPath}\n`);
+    if (result.plan.derivedFrom) {
+      const reuseLines = [];
+      printReuseTrace(reuseLines, result.plan);
+      output.write(`${reuseLines.join("\n")}\n`);
+    }
     output.write(
       `Review or edit the plan file before execution. Then run 'agent-qa verify run ${result.runId}'.\n`,
     );
@@ -1014,6 +1128,274 @@ function printServerEvidence(lines, integrity, runId) {
   }
 }
 
+function printWorkspaceContext(lines, context, contextHash) {
+  if (!context || typeof context !== "object") {
+    lines.push("", "Workspace verification state: not recorded for this run.");
+    return;
+  }
+  const workspace = context.workspace ?? {};
+  lines.push("", "Workspace verification state:");
+  lines.push(`  Algorithm: ${workspace.algorithm ?? "unknown"}`);
+  if (contextHash) lines.push(`  Context SHA-256: ${contextHash}`);
+  for (const [label, state] of [
+    ["Before", workspace.before],
+    ["After", workspace.after],
+  ]) {
+    if (!state) {
+      lines.push(`  ${label}: unavailable`);
+      continue;
+    }
+    lines.push(
+      `  ${label}: ${state.fingerprint ?? "unknown"} (${state.complete ? "complete" : "incomplete"}; ${state.files ?? 0} files; ${state.bytesHashed ?? 0} bytes; limits ${JSON.stringify(state.limits ?? {})})`,
+    );
+    if (Array.isArray(state.incompleteReasons) && state.incompleteReasons.length > 0) {
+      lines.push(`    Incomplete reasons: ${state.incompleteReasons.join(", ")}`);
+    }
+  }
+  lines.push(`  Stable during run: ${workspace.stable ? "yes" : "no"}`);
+  lines.push(`  Changed during run: ${workspace.changedDuringRun ? "yes" : "no"}`);
+  if (workspace.beforeError) lines.push(`  Before error: ${workspace.beforeError}`);
+  if (workspace.afterError) lines.push(`  After error: ${workspace.afterError}`);
+
+  const git = context.gitChanges;
+  lines.push("", "Git changes at verification time:");
+  if (!git || typeof git !== "object") {
+    lines.push("  Not recorded for this run.");
+    return;
+  }
+  if (!git.available) {
+    lines.push(`  Available: no (${git.reason ?? "Git information is not available."})`);
+    if (git.commit) lines.push(`  Commit: ${git.commit}`);
+    if (git.branch) lines.push(`  Branch: ${git.branch}`);
+    return;
+  }
+  lines.push(`  Available: yes`);
+  lines.push(`  Commit: ${git.commit ?? "none"}`);
+  lines.push(
+    `  Branch: ${git.branch ?? (git.detached ? "detached HEAD" : "unknown")}`,
+  );
+  const counts = git.counts ?? {};
+  lines.push(
+    `  Changed: ${counts.changed ?? 0}; added: ${counts.added ?? 0}; deleted: ${counts.deleted ?? 0}; renamed: ${counts.renamed ?? 0}; untracked: ${counts.untracked ?? 0}`,
+  );
+  lines.push(`  Truncated: ${git.truncated ? "yes" : "no"}`);
+  lines.push(
+    `  Sensitive paths omitted: ${git.sensitiveSkipped ?? 0}; Agent QA paths omitted: ${git.agentQaExcluded ?? 0}`,
+  );
+  const pushPaths = (label, items) => {
+    if (!Array.isArray(items) || items.length === 0) return;
+    lines.push(`  ${label}:`);
+    for (const item of items) lines.push(`    - ${item}`);
+  };
+  pushPaths("Changed paths", git.changed);
+  pushPaths("Added paths", git.added);
+  pushPaths("Deleted paths", git.deleted);
+  if (Array.isArray(git.renamed) && git.renamed.length > 0) {
+    lines.push("  Renamed paths:");
+    for (const item of git.renamed) {
+      lines.push(`    - ${item.from ?? "unknown"} -> ${item.path ?? "unknown"}`);
+    }
+  }
+  pushPaths("Untracked paths", git.untracked);
+  lines.push("  No diff contents were stored.");
+}
+
+function formatCompletionText(result) {
+  const lines = [
+    `Task completion: ${result.result}`,
+    `Task: ${result.taskId}`,
+    `Assessed at: ${result.assessedAt}`,
+    `Explanation: ${result.explanation}`,
+  ];
+  const run = result.latestCompletedRun;
+  if (run) {
+    lines.push(`Latest completed run: ${run.id}`);
+    lines.push(`  Completed: ${run.completedAt ?? "unknown"}`);
+    lines.push(`  Overall result: ${run.overallResult ?? "unknown"}`);
+    if (run.requirementSet) {
+      lines.push(
+        `  Requirement set: version ${run.requirementSet.version ?? "unknown"} (${run.requirementSet.contentHash ?? "unknown"})`,
+      );
+    }
+    if (run.planHash) lines.push(`  Plan hash: ${run.planHash}`);
+  } else {
+    lines.push("Latest completed run: none");
+  }
+
+  lines.push("", "Source prompts:");
+  const prompts = result.trace?.sourcePrompts ?? [];
+  if (prompts.length === 0) {
+    lines.push("  None recorded.");
+  } else {
+    for (const prompt of prompts) {
+      const label =
+        prompt.type === "follow-up"
+          ? `Follow-up ${prompt.followUpIndex}`
+          : "Original prompt";
+      lines.push(
+        `  ${label} (prompt ${prompt.promptId ?? "unknown"}${prompt.timestamp ? `, ${prompt.timestamp}` : ""}):`,
+      );
+      for (const textLine of String(prompt.text ?? "").split(/\r?\n/)) {
+        lines.push(`    ${textLine}`);
+      }
+    }
+  }
+
+  lines.push("", "Requirements:");
+  const requirements = result.trace?.requirements ?? [];
+  if (requirements.length === 0) {
+    lines.push("  No approved requirements were available for this decision.");
+  } else {
+    for (const requirement of requirements) {
+      lines.push(
+        `  [${requirement.requirementId}] ${requirement.verdict ?? "NO VERDICT"} - ${requirement.description}`,
+      );
+      if (requirement.method) lines.push(`    Method: ${requirement.method}`);
+      if (requirement.source) {
+        const source = requirement.source;
+        const sourceLabel =
+          source.type === "follow-up"
+            ? `follow-up ${source.followUpIndex ?? "?"}`
+            : "original prompt";
+        const quote = String(source.quote ?? "").replace(/\s+/g, " ").trim();
+        lines.push(
+          `    Source: ${sourceLabel} (prompt ${source.promptId ?? "unknown"})${quote ? `: "${quote}"` : ""}`,
+        );
+      }
+      if (requirement.explanation) lines.push(`    Explanation: ${requirement.explanation}`);
+      lines.push(`    Evidence: ${requirement.evidenceIds.join(", ") || "none"}`);
+      for (const criterion of requirement.criteria ?? []) {
+        lines.push(
+          `    Criterion ${criterion.index + 1} [${criterion.outcome}, ${criterion.method ?? "unknown"}]: ${criterion.criterion}`,
+        );
+        if (criterion.summary) lines.push(`      ${criterion.summary}`);
+        lines.push(
+          `      Evidence: ${(criterion.evidenceIds ?? []).join(", ") || "none"}`,
+        );
+      }
+    }
+  }
+
+  const workspace = result.workspaceFreshness ?? {};
+  lines.push("", "Workspace freshness:");
+  lines.push(`  Status: ${workspace.status ?? "unknown"}`);
+  lines.push(`  Current workspace matches verified workspace: ${
+    workspace.matches === true ? "yes" : workspace.matches === false ? "no" : "unknown"
+  }`);
+  lines.push(`  Stable during verification: ${workspace.stable ? "yes" : "no"}`);
+  const stateLine = (label, state) => {
+    if (!state) {
+      lines.push(`  ${label}: unavailable`);
+      return;
+    }
+    lines.push(
+      `  ${label}: ${state.fingerprint ?? "unknown"} (${state.complete ? "complete" : "incomplete"}; files ${state.files ?? 0}; bytes ${state.bytesHashed ?? 0})`,
+    );
+    if (Array.isArray(state.incompleteReasons) && state.incompleteReasons.length > 0) {
+      lines.push(`    Incomplete reasons: ${state.incompleteReasons.join(", ")}`);
+    }
+  };
+  stateLine("Before verification", workspace.before);
+  stateLine("After verification", workspace.after);
+  stateLine("Current workspace", workspace.current);
+
+  const evidence = result.evidence ?? {};
+  lines.push("", "Evidence integrity:");
+  lines.push(`  Valid: ${evidence.valid ? "yes" : "no"} (${evidence.items ?? 0} items)`);
+  lines.push(`  Workspace context hash valid: ${evidence.contextHashValid ? "yes" : "no"}`);
+  for (const error of Array.isArray(evidence.errors) ? evidence.errors : []) {
+    lines.push(`    - ${error}`);
+  }
+
+  const git = result.trace?.gitChanges;
+  lines.push("", "Git changes captured during verification:");
+  if (!git || typeof git !== "object") {
+    lines.push("  Not recorded for this run.");
+  } else if (!git.available) {
+    lines.push(`  Available: no (${git.reason ?? "Git information is not available."})`);
+  } else {
+    const counts = git.counts ?? {};
+    lines.push(`  Commit: ${git.commit ?? "none"}`);
+    lines.push(
+      `  Branch: ${git.branch ?? (git.detached ? "detached HEAD" : "unknown")}`,
+    );
+    lines.push(
+      `  Changed: ${counts.changed ?? 0}; added: ${counts.added ?? 0}; deleted: ${counts.deleted ?? 0}; renamed: ${counts.renamed ?? 0}; untracked: ${counts.untracked ?? 0}`,
+    );
+    if (Array.isArray(git.changed) && git.changed.length > 0) {
+      lines.push(`  Changed paths: ${git.changed.join(", ")}`);
+    }
+    if (Array.isArray(git.added) && git.added.length > 0) {
+      lines.push(`  Added paths: ${git.added.join(", ")}`);
+    }
+    if (Array.isArray(git.deleted) && git.deleted.length > 0) {
+      lines.push(`  Deleted paths: ${git.deleted.join(", ")}`);
+    }
+    if (Array.isArray(git.renamed) && git.renamed.length > 0) {
+      lines.push(
+        `  Renamed paths: ${git.renamed.map((entry) => `${entry.from ?? "unknown"} -> ${entry.path ?? "unknown"}`).join(", ")}`,
+      );
+    }
+    if (Array.isArray(git.untracked) && git.untracked.length > 0) {
+      lines.push(`  Untracked paths: ${git.untracked.join(", ")}`);
+    }
+    lines.push(`  Truncated: ${git.truncated ? "yes" : "no"}`);
+  }
+  lines.push("  No diff contents were stored.");
+
+  if (result.result !== "COMPLETE" && Array.isArray(result.reasons) && result.reasons.length > 0) {
+    lines.push("", "Reasons:");
+    for (const reason of result.reasons) lines.push(`  - ${reason}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+async function runCompletionCommand({ args, cwd, output, errorOutput }) {
+  if (args.length === 0 || args.length > 2) {
+    errorOutput.write(COMPLETION_USAGE);
+    return 1;
+  }
+  let taskId = null;
+  let json = false;
+  for (const arg of args) {
+    if (arg === "--json") {
+      if (json) {
+        errorOutput.write(COMPLETION_USAGE);
+        return 1;
+      }
+      json = true;
+    } else if (arg.startsWith("--")) {
+      errorOutput.write(COMPLETION_USAGE);
+      return 1;
+    } else if (taskId === null) {
+      taskId = arg;
+    } else {
+      errorOutput.write(COMPLETION_USAGE);
+      return 1;
+    }
+  }
+  if (!taskId) {
+    errorOutput.write(COMPLETION_USAGE);
+    return 1;
+  }
+  try {
+    await requireInitialized(cwd);
+    const result = await evaluateTaskCompletion({ cwd, taskId });
+    if (json) {
+      output.write(`${JSON.stringify(result, null, 2)}\n`);
+    } else {
+      output.write(formatCompletionText(result));
+    }
+    return result.result === "COMPLETE" ? 0 : 1;
+  } catch (error) {
+    if (error instanceof VerificationError || error instanceof RequirementsError) {
+      errorOutput.write(`${error.message}\n`);
+      return 1;
+    }
+    throw error;
+  }
+}
+
 async function runShowCommand({ runId, cwd, output, errorOutput }) {
   try {
     const config = await requireInitialized(cwd);
@@ -1034,6 +1416,7 @@ async function runShowCommand({ runId, cwd, output, errorOutput }) {
       lines.push("", "The plan has not run yet.");
       lines.push(`Plan: ${runPlanPath(cwd, runId)}`);
       printBrowserConfig(lines, plan, config);
+      printReuseTrace(lines, plan);
       lines.push("", "Requirements:");
       printPlanRequirements(lines, plan, cwd);
       printTestCatalog(lines, plan, cwd);
@@ -1051,6 +1434,12 @@ async function runShowCommand({ runId, cwd, output, errorOutput }) {
       lines.push(
         `Summary: PASS ${summary.pass}, FAIL ${summary.fail}, NEEDS REVIEW ${summary.needsReview}, NOT TESTED ${summary.notTested}`,
       );
+      try {
+        const { data: plan } = await readRunPlan(cwd, runId);
+        printReuseTrace(lines, plan);
+      } catch {
+        // Completed-run display still works when a legacy plan cannot be read.
+      }
       lines.push("", "Requirement verdicts:");
       for (const verdict of verdicts.verdicts) {
         lines.push(`[${verdict.requirementId}] ${verdict.verdict} - ${verdict.description}`);
@@ -1141,6 +1530,19 @@ async function runShowCommand({ runId, cwd, output, errorOutput }) {
 
       printBrowserEvidence(lines, integrity, runId);
       printServerEvidence(lines, integrity, runId);
+      try {
+        const contextResult = await readRunContext(cwd, runId);
+        printWorkspaceContext(
+          lines,
+          contextResult?.data ?? null,
+          run.contextHash ?? null,
+        );
+      } catch (error) {
+        lines.push(
+          "",
+          `Workspace verification state could not be read: ${error.message}`,
+        );
+      }
 
       if (!integrity.valid) {
         lines.push("", "Warning: evidence integrity check failed.");
@@ -1150,6 +1552,7 @@ async function runShowCommand({ runId, cwd, output, errorOutput }) {
       lines.push(`  Run: ${runFilePath(cwd, runId)}`);
       lines.push(`  Plan: ${runPlanPath(cwd, runId)}`);
       lines.push(`  Snapshot: ${runSnapshotPath(cwd, runId)}`);
+      if (run.contextFile) lines.push(`  Workspace context: ${runContextPath(cwd, runId)}`);
       lines.push(`  Evidence index: ${runEvidenceIndexPath(cwd, runId)}`);
       lines.push(`  JSON report: ${runReportPath(cwd, runId, "json")}`);
       lines.push(`  Markdown report: ${runReportPath(cwd, runId, "md")}`);
@@ -1179,11 +1582,18 @@ export async function runVerifyCommand({
   }
   const [command, ...rest] = args;
   if (command === "plan") {
-    if (rest.length !== 1) {
-      errors.write("Usage: agent-qa verify plan <task-id>\n");
+    const parsed = parsePlanArgs(rest);
+    if (parsed.error) {
+      errors.write(parsed.error);
       return 1;
     }
-    return runPlanCommand({ taskId: rest[0], cwd, output, errorOutput: errors });
+    return runPlanCommand({
+      taskId: parsed.taskId,
+      fromRunId: parsed.fromRunId,
+      cwd,
+      output,
+      errorOutput: errors,
+    });
   }
   if (command === "discover") {
     return runDiscoverCommand({ args: rest, cwd, output, errorOutput: errors });
@@ -1226,6 +1636,9 @@ export async function runVerifyCommand({
       return 1;
     }
     return runShowCommand({ runId: rest[0], cwd, output, errorOutput: errors });
+  }
+  if (command === "completion") {
+    return runCompletionCommand({ args: rest, cwd, output, errorOutput: errors });
   }
   errors.write(
     `Unknown verify command or option: ${args.join(" ")}\nRun 'agent-qa verify --help' to see available commands.\n`,

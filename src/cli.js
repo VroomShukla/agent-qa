@@ -40,7 +40,9 @@ Commands:
                              Approve a reviewed requirement set
   requirements status <task-id>
                              Show the requirement set status
-  verify plan <task-id>      Plan verification for an approved requirement set
+  verify plan <task-id> [--from <run-id>]
+                             Plan verification for an approved requirement set
+                             (optionally reuse mappings from an earlier run)
   verify discover [--json]   List project test scripts and test files (read-only)
   verify map <run-id> <requirement-id> <criterion-number> <test-id>
                              Map a project test to one acceptance criterion
@@ -49,6 +51,8 @@ Commands:
   verify run <run-id> [--allow-test <check-id> ...] [--allow-browser <check-id> ...] [--allow-server]
                              Run a planned verification (explicit permission for checks and servers)
   verify show <run-id>       Show a verification run and its verdicts
+  verify completion <task-id> [--json]
+                             Check task completion, evidence integrity, and workspace freshness
 
 Requirement extraction providers:
   Ollama: agent-qa requirements configure --provider ollama --model <model>
