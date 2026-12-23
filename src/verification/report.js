@@ -18,14 +18,23 @@ const PROJECT_TEST_LIMITATIONS = [
   "Manual review items need a person to collect direct evidence before they can pass.",
 ];
 
-const BROWSER_LIMITATIONS = [
+const BROWSER_BASE_LIMITATIONS = [
   "Browser checks drive Chromium through Playwright with the operating system permissions of the Agent QA process. This is not a security sandbox.",
   "A browser check runs only after explicit permission for that check in this run. Permission is not saved or reused.",
-  "Stage 6.3 Phase 1 uses an already-running local application. Agent QA does not start or stop development servers.",
   "Browser navigation and requests are limited to localhost, 127.0.0.1, and ::1 origins. External requests, downloads, uploads, popups, file URLs, and new tabs are blocked.",
   "A passing browser check needs direct assertion evidence with no unexpected browser errors or failed requests. A screenshot alone never gives PASS.",
   "Password fields are masked in screenshots. Screenshots can still show other page content and synthetic test data.",
   "Manual review items need a person to collect direct evidence before they can pass.",
+];
+
+const BROWSER_EXISTING_SERVER_LIMITATIONS = [
+  "This run uses an already-running local application. Agent QA did not start or stop a development server.",
+];
+
+const BROWSER_MANAGED_SERVER_LIMITATIONS = [
+  "Agent QA starts the configured development server only after explicit permission for this run and stops only the process tree it started. It does not stop servers it did not start.",
+  "Server readiness is detected by repeated local HTTP requests to browser.baseUrl. Readiness timeouts, early exits, and server start failures give NEEDS REVIEW. Missing configuration, invalid commands, missing executables, port conflicts, and denied permission give NOT TESTED.",
+  "Development server commands run with the minimal environment allowlist and without secret environment variables. Server output is redacted and truncated.",
 ];
 
 function relativeArtifacts(runId) {
@@ -92,6 +101,7 @@ function browserEvidenceDetails(evidenceBundle) {
     const payload = evidenceBundle.payloads?.[item.id];
     if (!payload) continue;
     const data = payload.data ?? {};
+    if (item.kind === "development-server") continue;
     const isBrowser =
       item.method === VERIFICATION_METHODS.BROWSER ||
       payload.method === VERIFICATION_METHODS.BROWSER ||
@@ -108,6 +118,7 @@ function browserEvidenceDetails(evidenceBundle) {
       summary: payload.summary ?? item.summary ?? "",
       result: data.result ?? null,
       browser: data.browser ?? null,
+      server: data.server ?? null,
       baseUrl: data.baseUrl ?? null,
       timeoutMs: data.timeoutMs ?? null,
       permission: data.permission ?? null,
@@ -133,6 +144,18 @@ function browserEvidenceDetails(evidenceBundle) {
     });
   }
   const assertions = checks.flatMap((check) => check.assertions);
+  const blockedResultCodes = [
+    "permission-denied",
+    "playwright-unavailable",
+    "browser-unavailable",
+    "missing-prerequisite",
+    "invalid-recipe",
+    "server-permission-denied",
+    "server-not-configured",
+    "server-command-invalid",
+    "server-executable-not-found",
+    "server-port-in-use",
+  ];
   const sumLength = (key) =>
     checks.reduce((total, check) => total + (Array.isArray(check[key]) ? check[key].length : 0), 0);
   return {
@@ -141,14 +164,12 @@ function browserEvidenceDetails(evidenceBundle) {
       totalChecks: checks.length,
       passedChecks: checks.filter((check) => check.result === "all-assertions-passed").length,
       failedChecks: checks.filter((check) => check.result === "assertion-failed").length,
-      blockedChecks: checks.filter((check) =>
-        [
-          "permission-denied",
-          "playwright-unavailable",
-          "browser-unavailable",
-          "missing-prerequisite",
-          "invalid-recipe",
-        ].includes(check.result),
+      blockedChecks: checks.filter((check) => blockedResultCodes.includes(check.result)).length,
+      inconclusiveChecks: checks.filter(
+        (check) =>
+          check.result !== "all-assertions-passed" &&
+          check.result !== "assertion-failed" &&
+          !blockedResultCodes.includes(check.result),
       ).length,
       permissionDeniedChecks: checks.filter(
         (check) => check.permission?.requested && !check.permission?.granted,
@@ -167,6 +188,141 @@ function browserEvidenceDetails(evidenceBundle) {
   };
 }
 
+function serverEvidenceDetails(evidenceBundle) {
+  const lifecycles = [];
+  const items = Array.isArray(evidenceBundle.index?.items) ? evidenceBundle.index.items : [];
+  for (const item of items) {
+    if (item.kind !== "development-server") continue;
+    const payload = evidenceBundle.payloads?.[item.id];
+    if (!payload) continue;
+    const data = payload.data ?? {};
+    lifecycles.push({
+      evidenceId: item.id,
+      requirementIds: item.requirementIds ?? [],
+      checkIds: item.checkIds ?? [],
+      summary: payload.summary ?? item.summary ?? "",
+      result: data.result ?? null,
+      status: data.status ?? null,
+      mode: data.mode ?? "managed",
+      baseUrl: data.baseUrl ?? null,
+      readinessUrl: data.readinessUrl ?? null,
+      readinessTimeoutMs: data.readinessTimeoutMs ?? null,
+      readyAt: data.readyAt ?? null,
+      readinessDurationMs: data.readinessDurationMs ?? null,
+      readinessProbes: data.readinessProbes ?? 0,
+      command: data.command ?? null,
+      environment: data.environment ?? null,
+      permission: data.permission ?? null,
+      startedByAgentQa: data.startedByAgentQa === true,
+      startedAt: data.startedAt ?? null,
+      process: data.process ?? null,
+      stop: data.stop ?? null,
+      logs: data.logs ?? null,
+      error: data.error ?? null,
+      exitedBeforeStop: data.exitedBeforeStop === true,
+      browserChecks: Array.isArray(data.browserChecks) ? data.browserChecks : [],
+    });
+  }
+  const blockedResults = [
+    "permission-denied",
+    "not-configured",
+    "command-invalid",
+    "executable-not-found",
+    "port-in-use",
+  ];
+  const failedResults = ["start-failed", "exited-early", "timeout"];
+  return {
+    lifecycles,
+    summary: {
+      totalServers: lifecycles.length,
+      readyServers: lifecycles.filter((entry) => entry.result === "ready").length,
+      blockedServers: lifecycles.filter((entry) => blockedResults.includes(entry.result)).length,
+      failedServers: lifecycles.filter((entry) => failedResults.includes(entry.result)).length,
+      cleanupFailed: lifecycles.filter(
+        (entry) => entry.stop?.attempted === true && entry.stop?.completed !== true,
+      ).length,
+      permissionDenied: lifecycles.filter(
+        (entry) => entry.permission?.requested && !entry.permission?.granted,
+      ).length,
+      startedByAgentQa: lifecycles.filter((entry) => entry.startedByAgentQa === true).length,
+    },
+  };
+}
+
+function appendServerEvidenceMarkdown(lines, server, runId) {
+  lines.push("## Development server evidence", "");
+  if (server.lifecycles.length === 0) {
+    lines.push("No managed development server was used for this run.", "");
+    return;
+  }
+  const summary = server.summary;
+  lines.push(
+    `- Servers: ${summary.totalServers}`,
+    `- Ready servers: ${summary.readyServers}`,
+    `- Blocked servers: ${summary.blockedServers}`,
+    `- Failed servers: ${summary.failedServers}`,
+    `- Cleanup failed: ${summary.cleanupFailed}`,
+    `- Permission denied: ${summary.permissionDenied}`,
+    `- Started by Agent QA: ${summary.startedByAgentQa}`,
+    "",
+  );
+  for (const lifecycle of server.lifecycles) {
+    const command = lifecycle.command ?? {};
+    const environment = lifecycle.environment ?? {};
+    const permission = lifecycle.permission ?? {};
+    const stop = lifecycle.stop ?? {};
+    lines.push(
+      `### ${lifecycle.evidenceId}: ${lifecycle.summary}`,
+      "",
+      `- **Result:** ${lifecycle.result ?? "unknown"} (status: ${lifecycle.status ?? "unknown"})`,
+      `- **Server mode:** ${lifecycle.mode}`,
+      `- **Configured command:** \`${command.requested ?? "(not set)"}\``,
+      `- **Executable:** \`${command.requestedExecutable ?? "unknown"}\`${
+        command.resolvedExecutable && command.resolvedExecutable !== command.requestedExecutable
+          ? ` (resolved: \`${command.resolvedExecutable}\`)`
+          : ""
+      }`,
+      `- **Arguments:** \`${JSON.stringify(command.requestedArgs ?? command.args ?? [])}\``,
+      `- **Working directory:** \`${command.cwd ?? "unknown"}\``,
+    );
+    if (command.windowsWrapper) {
+      lines.push(`- **Windows wrapper:** ${command.windowsWrapper} (shell disabled)`);
+    }
+    lines.push(
+      `- **Environment policy:** ${environment.policy ?? "minimal-allowlist"}`,
+      `- **Passed environment names:** ${(environment.passedNames ?? []).join(", ") || "none"}`,
+      `- **Permission:** ${permission.granted ? `granted (${permission.mode ?? "explicit"})` : `not granted (${permission.mode ?? "not requested"})`}`,
+      `- **Base URL:** ${lifecycle.baseUrl ?? "unknown"}`,
+      `- **Readiness:** timeout ${lifecycle.readinessTimeoutMs ?? "unknown"} ms; ready at ${lifecycle.readyAt ?? "not ready"}; probes ${lifecycle.readinessProbes ?? 0}; duration ${lifecycle.readinessDurationMs ?? "unknown"} ms`,
+      `- **Started by Agent QA:** ${lifecycle.startedByAgentQa ? "yes" : "no"}`,
+      `- **Started:** ${lifecycle.startedAt ?? "not run"}`,
+      `- **Process:** pid ${lifecycle.process?.pid ?? "none"}; exit code ${lifecycle.process?.exitCode ?? "none"}; signal ${lifecycle.process?.signal ?? "none"}`,
+      `- **Cleanup:** attempted ${stop.attempted ? "yes" : "no"}; completed ${stop.completed ? "yes" : "no"}; method ${stop.method ?? "unknown"}; forced ${stop.forced ? "yes" : "no"}; stopped at ${stop.stoppedAt ?? "not stopped"}; duration ${stop.durationMs ?? "unknown"} ms`,
+    );
+    if (stop.error) lines.push(`- **Cleanup error:** ${stop.error}`);
+    if (lifecycle.error?.message) {
+      lines.push(`- **Error:** \`${lifecycle.error.code ?? "error"}\`: ${lifecycle.error.message}`);
+    }
+    if (lifecycle.logs?.stdout) {
+      lines.push("", "**Server standard output:**", "");
+      for (const line of String(lifecycle.logs.stdout).split("\n")) lines.push(`    ${line}`);
+      if (lifecycle.logs.stdoutTruncated) lines.push("    (truncated)");
+    }
+    if (lifecycle.logs?.stderr) {
+      lines.push("", "**Server standard error:**", "");
+      for (const line of String(lifecycle.logs.stderr).split("\n")) lines.push(`    ${line}`);
+      if (lifecycle.logs.stderrTruncated) lines.push("    (truncated)");
+    }
+    if (lifecycle.browserChecks.length > 0) {
+      lines.push(
+        "",
+        `- **Browser checks using this server:** ${lifecycle.browserChecks.map((entry) => entry.checkId).join(", ")}`,
+      );
+    }
+    lines.push("", `Evidence: \`.agent-qa/evidence/${runId}/${lifecycle.evidenceId}.json\``, "");
+  }
+}
+
 function appendBrowserEvidenceMarkdown(lines, browser, runId) {
   lines.push("## Browser verification evidence", "");
   if (browser.checks.length === 0) {
@@ -179,6 +335,7 @@ function appendBrowserEvidenceMarkdown(lines, browser, runId) {
     `- Passed checks: ${summary.passedChecks}`,
     `- Failed checks: ${summary.failedChecks}`,
     `- Blocked checks: ${summary.blockedChecks}`,
+    `- Inconclusive checks: ${summary.inconclusiveChecks}`,
     `- Permission denied checks: ${summary.permissionDeniedChecks}`,
     `- Assertions passed: ${summary.passedAssertions}`,
     `- Assertions failed: ${summary.failedAssertions}`,
@@ -208,6 +365,11 @@ function appendBrowserEvidenceMarkdown(lines, browser, runId) {
       `- **Completed:** ${check.execution?.completedAt ?? "not run"}`,
       `- **Duration:** ${check.execution?.durationMs ?? 0} ms`,
     );
+    if (check.server) {
+      lines.push(
+        `- **Development server:** ${check.server.mode ?? "managed"} (${check.server.result ?? "unknown"}); started by Agent QA: ${check.server.startedByAgentQa ? "yes" : "no"}`,
+      );
+    }
     if (check.policy?.message) lines.push(`- **Policy:** ${check.policy.message}`);
     if (check.error?.message) {
       lines.push(`- **Error:** \`${check.error.code ?? "error"}\`: ${check.error.message}`);
@@ -361,10 +523,17 @@ export function buildVerificationReport({
   const artifacts = relativeArtifacts(run.id);
   const projectTests = projectTestEvidenceDetails(evidenceBundle);
   const browser = browserEvidenceDetails(evidenceBundle);
+  const server = serverEvidenceDetails(evidenceBundle);
   const baseLimitations =
     projectTests.commands.length > 0
       ? PROJECT_TEST_LIMITATIONS
       : NO_PROJECT_TEST_LIMITATIONS;
+  const usesManagedServer =
+    server.lifecycles.length > 0 ||
+    browser.checks.some((check) => check.browser?.serverMode === "managed");
+  const browserLimitations = usesManagedServer
+    ? [...BROWSER_BASE_LIMITATIONS, ...BROWSER_MANAGED_SERVER_LIMITATIONS]
+    : [...BROWSER_BASE_LIMITATIONS, ...BROWSER_EXISTING_SERVER_LIMITATIONS];
   const limitations =
     browser.checks.length > 0
       ? [
@@ -374,7 +543,7 @@ export function buildVerificationReport({
                 item,
               ),
           ),
-          ...BROWSER_LIMITATIONS,
+          ...browserLimitations,
         ]
       : baseLimitations;
   const report = redactDeep({
@@ -408,6 +577,7 @@ export function buildVerificationReport({
     })),
     projectTests,
     browser,
+    server,
     artifacts,
     limitations,
     planSummary: {
@@ -635,6 +805,7 @@ export function buildVerificationReport({
   }
 
   appendBrowserEvidenceMarkdown(lines, report.browser, run.id);
+  appendServerEvidenceMarkdown(lines, report.server, run.id);
 
   lines.push(
     "## Scope and limitations",

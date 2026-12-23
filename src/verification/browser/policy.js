@@ -3,6 +3,14 @@ import { redactSecrets } from "../redact.js";
 export const BROWSER_ENGINE = "playwright";
 export const BROWSER_NAME = "chromium";
 export const BROWSER_SERVER_MODE = "existing";
+export const BROWSER_SERVER_MODE_MANAGED = "managed";
+export const BROWSER_SERVER_MODES = Object.freeze([
+  BROWSER_SERVER_MODE,
+  BROWSER_SERVER_MODE_MANAGED,
+]);
+export const DEFAULT_SERVER_READINESS_TIMEOUT_MS = 30000;
+export const MIN_SERVER_READINESS_TIMEOUT_MS = 1000;
+export const MAX_SERVER_READINESS_TIMEOUT_MS = 120000;
 export const DEFAULT_BROWSER_TIMEOUT_MS = 30000;
 export const MIN_BROWSER_TIMEOUT_MS = 1000;
 export const MAX_BROWSER_TIMEOUT_MS = 120000;

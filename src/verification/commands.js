@@ -4,6 +4,8 @@ import { resolve } from "node:path";
 import { readProjectConfig } from "../config.js";
 import { RequirementsError } from "../requirements/errors.js";
 import {
+  BROWSER_SERVER_MODE_MANAGED,
+  DEFAULT_SERVER_READINESS_TIMEOUT_MS,
   MAX_RECIPE_BYTES,
   resolveApprovedPath,
 } from "./browser/policy.js";
@@ -41,7 +43,7 @@ Commands:
                      Options: --timeout <ms>, --env <NAME> (repeatable)
   browser map <run-id> <requirement-id> <criterion-number> <recipe.json> [--timeout <ms>]
                      Map a JSON browser recipe to one acceptance criterion
-  run <run-id> [--allow-test <check-id> ...] [--allow-browser <check-id> ...]
+  run <run-id> [--allow-test <check-id> ...] [--allow-browser <check-id> ...] [--allow-server]
                      Validate and run a planned verification
   show <run-id>      Show a verification run and its verdicts
   discover [--json]  List project test scripts and test files (read-only)
@@ -50,10 +52,11 @@ Methods:
   file-inspection    Read-only checks of explicit project files
   manual-review      A checklist for a person. It never gives PASS.
   project-tests      Run explicitly mapped project tests after permission
-  browser            Run an approved browser recipe against an already-running local app
-                     after permission (Playwright with Chromium)
+  browser            Run an approved browser recipe against a local app after permission
+                     (Playwright with Chromium). browser.server.mode is "existing" or "managed".
 
 This version does not run project code, tests, servers, or browsers without explicit permission for each check.
+Managed development servers run only the configured command from .agent-qa/config.json after permission.
 `;
 
 const MAP_USAGE =
@@ -61,7 +64,7 @@ const MAP_USAGE =
 const BROWSER_MAP_USAGE =
   "Usage: agent-qa verify browser map <run-id> <requirement-id> <criterion-number> <recipe.json> [--timeout <ms>]\n";
 const RUN_USAGE =
-  "Usage: agent-qa verify run <run-id> [--allow-test <check-id> ...] [--allow-browser <check-id> ...]\n";
+  "Usage: agent-qa verify run <run-id> [--allow-test <check-id> ...] [--allow-browser <check-id> ...] [--allow-server]\n";
 
 async function requireInitialized(cwd) {
   let config;
@@ -76,6 +79,7 @@ async function requireInitialized(cwd) {
       "NOT_INITIALIZED",
     );
   }
+  return config;
 }
 
 function countMethods(plan) {
@@ -108,12 +112,27 @@ function printCommandDetails(lines, command, cwd, indent = "      ") {
   }
 }
 
-function printBrowserConfig(lines, plan) {
+function printBrowserConfig(lines, plan, config = null) {
   const browser = plan.browser;
   if (!browser || typeof browser !== "object" || Array.isArray(browser)) return;
   lines.push("", "Browser configuration:");
   lines.push(`  Engine: ${browser.engine ?? "playwright"} (${browser.browser ?? "chromium"})`);
-  lines.push(`  Server mode: ${browser.server?.mode ?? "existing"}`);
+  const serverMode = browser.server?.mode ?? "existing";
+  lines.push(`  Server mode: ${serverMode}`);
+  if (serverMode === BROWSER_SERVER_MODE_MANAGED) {
+    const readinessTimeoutMs = Number.isInteger(browser.server?.readinessTimeoutMs)
+      ? browser.server.readinessTimeoutMs
+      : DEFAULT_SERVER_READINESS_TIMEOUT_MS;
+    lines.push(`  Readiness timeout: ${readinessTimeoutMs} ms`);
+    const command = config?.developmentServer?.command;
+    lines.push(
+      `  Development server command: ${
+        typeof command === "string" && command.trim().length > 0
+          ? command.trim()
+          : "(not configured)"
+      }`,
+    );
+  }
   lines.push(`  Base URL: ${browser.baseUrl ?? "(not set)"}`);
   const timeoutMs = Number.isInteger(browser.timeoutMs) ? browser.timeoutMs : 30000;
   lines.push(`  Timeout: ${timeoutMs} ms`);
@@ -267,6 +286,7 @@ export function parseRunArgs(args) {
   const runId = args[0];
   const allowedTestCheckIds = new Set();
   const allowedBrowserCheckIds = new Set();
+  let allowedServer = false;
   for (let index = 1; index < args.length; index += 1) {
     const option = args[index];
     if (option === "--allow-test") {
@@ -279,11 +299,13 @@ export function parseRunArgs(args) {
       if (!checkId || checkId.startsWith("--")) return { error: RUN_USAGE };
       allowedBrowserCheckIds.add(checkId);
       index += 1;
+    } else if (option === "--allow-server") {
+      allowedServer = true;
     } else {
       return { error: RUN_USAGE };
     }
   }
-  return { runId, allowedTestCheckIds, allowedBrowserCheckIds };
+  return { runId, allowedTestCheckIds, allowedBrowserCheckIds, allowedServer };
 }
 
 function parseBrowserMapArgs(args) {
@@ -362,6 +384,7 @@ export function createPermissionPrompter({
   cwd,
   allowedTestCheckIds,
   allowedBrowserCheckIds = new Set(),
+  allowedServer = false,
 }) {
   let reader = null;
   const ensureReader = () => {
@@ -423,6 +446,11 @@ export function createPermissionPrompter({
       output.write(
         `  Browser: ${request.browserName ?? "chromium"} (${request.engine ?? "playwright"}); server mode: ${request.serverMode ?? "existing"}\n`,
       );
+      if (request.managedServer) {
+        output.write(
+          "  Development server: managed by Agent QA (started after separate permission; stopped after browser checks)\n",
+        );
+      }
       output.write(`  Timeout: ${request.timeoutMs} ms\n`);
       output.write("  Ordered browser actions and assertions:\n");
       const steps = Array.isArray(request.recipe?.steps) ? request.recipe.steps : [];
@@ -446,6 +474,55 @@ export function createPermissionPrompter({
         }
       }
       output.write("Run this browser check? [y/N] ");
+      const answer = await lineReader.nextLine();
+      output.write("\n");
+      return {
+        granted: /^y(?:es)?$/i.test(String(answer ?? "").trim()),
+        mode: "prompt",
+      };
+    },
+    async authorizeServer(request) {
+      if (allowedServer === true) {
+        return { granted: true, mode: "flag" };
+      }
+      const lineReader = ensureReader();
+      output.write("\nPermission required to start the development server:\n");
+      output.write(`  Command: ${request.command}\n`);
+      const resolved =
+        request.resolvedExecutable &&
+        request.resolvedExecutable !== request.requestedExecutable
+          ? ` (resolved: ${request.resolvedExecutable})`
+          : "";
+      output.write(`  Executable: ${request.requestedExecutable}${resolved}\n`);
+      if (request.windowsWrapper) {
+        output.write(
+          `  Windows wrapper: ${request.windowsWrapper} (shell disabled; .cmd shim only)\n`,
+        );
+      }
+      output.write(`  Arguments: ${JSON.stringify(request.args ?? [])}\n`);
+      output.write(`  Working directory: . (${request.cwd})\n`);
+      output.write(
+        `  Environment: minimal allowlist (${(request.environment?.passedNames ?? []).join(", ") || "none"})\n`,
+      );
+      output.write(`  Base URL: ${request.baseUrl}\n`);
+      output.write(`  Readiness timeout: ${request.readinessTimeoutMs} ms\n`);
+      const checks = Array.isArray(request.browserChecks) ? request.browserChecks : [];
+      output.write(
+        `  Browser checks that need this server: ${
+          checks.length > 0
+            ? checks
+                .map(
+                  (entry) =>
+                    `${entry.checkId} (${entry.requirementId} criterion ${entry.criterionIndex + 1})`,
+                )
+                .join(", ")
+            : "none"
+        }\n`,
+      );
+      output.write(
+        "  Agent QA will start this process and stop only the process tree it started.\n",
+      );
+      output.write("Start this development server command? [y/N] ");
       const answer = await lineReader.nextLine();
       output.write("\n");
       return {
@@ -683,6 +760,7 @@ async function runRunCommand({
   input,
   allowedTestCheckIds,
   allowedBrowserCheckIds,
+  allowedServer,
 }) {
   const prompter = createPermissionPrompter({
     input,
@@ -690,6 +768,7 @@ async function runRunCommand({
     cwd,
     allowedTestCheckIds,
     allowedBrowserCheckIds,
+    allowedServer,
   });
   try {
     await requireInitialized(cwd);
@@ -698,6 +777,7 @@ async function runRunCommand({
       runId,
       authorizeTest: (request) => prompter.authorize(request),
       authorizeBrowser: (request) => prompter.authorizeBrowser(request),
+      authorizeServer: (request) => prompter.authorizeServer(request),
     });
     const summary = result.verdicts.summary;
     output.write(`Verification run completed: ${runId}\n`);
@@ -715,6 +795,12 @@ async function runRunCommand({
     const browserChecks = result.report?.browser?.summary?.totalChecks ?? 0;
     if (browserChecks > 0) {
       output.write(`Browser checks: ${browserChecks}\n`);
+    }
+    const serverSummary = result.report?.server?.summary;
+    if (serverSummary && serverSummary.totalServers > 0) {
+      output.write(
+        `Development server: ${serverSummary.readyServers} ready, ${serverSummary.blockedServers} blocked, ${serverSummary.failedServers} failed, cleanup failed ${serverSummary.cleanupFailed}\n`,
+      );
     }
     output.write(`JSON report: ${result.reportPaths.json}\n`);
     output.write(`Markdown report: ${result.reportPaths.markdown}\n`);
@@ -736,6 +822,7 @@ function printBrowserEvidence(lines, integrity, runId) {
     const payload = integrity.payloads?.[item.id];
     return (
       payload &&
+      item.kind !== "development-server" &&
       (item.method === VERIFICATION_METHODS.BROWSER ||
         String(item.kind ?? "").startsWith("browser"))
     );
@@ -752,6 +839,11 @@ function printBrowserEvidence(lines, integrity, runId) {
     lines.push(
       `  Browser: ${data.browser?.engine ?? "playwright"} (${data.browser?.name ?? "chromium"}); server mode: ${data.browser?.serverMode ?? "existing"}`,
     );
+    if (data.server) {
+      lines.push(
+        `  Development server: ${data.server.mode ?? "managed"} (${data.server.result ?? "unknown"}); started by Agent QA: ${data.server.startedByAgentQa ? "yes" : "no"}`,
+      );
+    }
     lines.push(`  Base URL: ${data.baseUrl ?? "unknown"}`);
     lines.push(`  URL: ${data.page?.url || "unknown"}`);
     lines.push(`  Page title: ${data.page?.title || "(none)"}`);
@@ -854,9 +946,77 @@ function printBrowserEvidence(lines, integrity, runId) {
   }
 }
 
+function printServerEvidence(lines, integrity, runId) {
+  const items = (integrity.index?.items ?? []).filter(
+    (item) => item.kind === "development-server",
+  );
+  if (items.length === 0) return;
+  lines.push("", "Development server evidence:");
+  for (const item of items) {
+    const payload = integrity.payloads?.[item.id];
+    if (!payload) continue;
+    const data = payload.data ?? {};
+    const command = data.command ?? {};
+    const environment = data.environment ?? {};
+    const stop = data.stop ?? {};
+    lines.push(`[${item.id}] ${payload.summary}`);
+    lines.push(`  Result: ${data.result ?? "unknown"} (status: ${data.status ?? "unknown"})`);
+    lines.push(`  Server mode: ${data.mode ?? "managed"}`);
+    lines.push(`  Configured command: ${command.requested ?? "(not set)"}`);
+    const resolved =
+      command.resolvedExecutable &&
+      command.resolvedExecutable !== command.requestedExecutable
+        ? ` (resolved: ${command.resolvedExecutable})`
+        : "";
+    lines.push(`  Executable: ${command.requestedExecutable ?? "unknown"}${resolved}`);
+    lines.push(`  Arguments: ${JSON.stringify(command.requestedArgs ?? command.args ?? [])}`);
+    lines.push(`  Working directory: ${command.cwd ?? "unknown"}`);
+    if (command.windowsWrapper) {
+      lines.push(`  Windows wrapper: ${command.windowsWrapper} (shell disabled)`);
+    }
+    lines.push(
+      `  Environment policy: ${environment.policy ?? "minimal-allowlist"}; passed names: ${(environment.passedNames ?? []).join(", ") || "none"}`,
+    );
+    lines.push(
+      `  Permission: ${data.permission?.granted ? "granted" : "not granted"} (${data.permission?.mode ?? "unknown"})`,
+    );
+    lines.push(`  Base URL: ${data.baseUrl ?? "unknown"}`);
+    lines.push(
+      `  Readiness timeout: ${data.readinessTimeoutMs ?? "unknown"} ms; started by Agent QA: ${data.startedByAgentQa ? "yes" : "no"}; ready at: ${data.readyAt ?? "not ready"} (${data.readinessProbes ?? 0} probes, ${data.readinessDurationMs ?? "unknown"} ms)`,
+    );
+    lines.push(`  Started: ${data.startedAt ?? "not run"}`);
+    lines.push(
+      `  Process: pid ${data.process?.pid ?? "none"}; exit code ${data.process?.exitCode ?? "none"}; signal ${data.process?.signal ?? "none"}`,
+    );
+    lines.push(
+      `  Stop: attempted ${stop.attempted ? "yes" : "no"}; completed ${stop.completed ? "yes" : "no"}; method ${stop.method ?? "unknown"}; forced ${stop.forced ? "yes" : "no"}; stopped at ${stop.stoppedAt ?? "not stopped"}; duration ${stop.durationMs ?? "unknown"} ms`,
+    );
+    if (stop.error) lines.push(`  Stop error: ${stop.error}`);
+    if (data.error?.message) {
+      lines.push(`  Error: ${data.error.code ?? "error"}: ${data.error.message}`);
+    }
+    if (data.logs?.stdout) {
+      lines.push("  Server standard output:");
+      for (const line of String(data.logs.stdout).split("\n")) lines.push(`    ${line}`);
+      if (data.logs.stdoutTruncated) lines.push("    (truncated)");
+    }
+    if (data.logs?.stderr) {
+      lines.push("  Server standard error:");
+      for (const line of String(data.logs.stderr).split("\n")) lines.push(`    ${line}`);
+      if (data.logs.stderrTruncated) lines.push("    (truncated)");
+    }
+    const checks = Array.isArray(data.browserChecks) ? data.browserChecks : [];
+    if (checks.length > 0) {
+      lines.push(
+        `  Browser checks using this server: ${checks.map((entry) => entry.checkId).join(", ")}`,
+      );
+    }
+  }
+}
+
 async function runShowCommand({ runId, cwd, output, errorOutput }) {
   try {
-    await requireInitialized(cwd);
+    const config = await requireInitialized(cwd);
     const run = await readVerificationRun(cwd, runId);
     const lines = [
       `Verification run: ${run.id}`,
@@ -873,7 +1033,7 @@ async function runShowCommand({ runId, cwd, output, errorOutput }) {
       const { data: plan } = await readRunPlan(cwd, runId);
       lines.push("", "The plan has not run yet.");
       lines.push(`Plan: ${runPlanPath(cwd, runId)}`);
-      printBrowserConfig(lines, plan);
+      printBrowserConfig(lines, plan, config);
       lines.push("", "Requirements:");
       printPlanRequirements(lines, plan, cwd);
       printTestCatalog(lines, plan, cwd);
@@ -980,6 +1140,7 @@ async function runShowCommand({ runId, cwd, output, errorOutput }) {
       }
 
       printBrowserEvidence(lines, integrity, runId);
+      printServerEvidence(lines, integrity, runId);
 
       if (!integrity.valid) {
         lines.push("", "Warning: evidence integrity check failed.");
@@ -1056,6 +1217,7 @@ export async function runVerifyCommand({
       input,
       allowedTestCheckIds: parsed.allowedTestCheckIds,
       allowedBrowserCheckIds: parsed.allowedBrowserCheckIds,
+      allowedServer: parsed.allowedServer === true,
     });
   }
   if (command === "show") {

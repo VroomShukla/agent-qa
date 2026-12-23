@@ -46,8 +46,8 @@ Commands:
                              Map a project test to one acceptance criterion
   verify browser map <run-id> <requirement-id> <criterion-number> <recipe.json>
                              Map a JSON browser recipe to one acceptance criterion
-  verify run <run-id> [--allow-test <check-id> ...] [--allow-browser <check-id> ...]
-                             Run a planned verification (explicit permission for checks)
+  verify run <run-id> [--allow-test <check-id> ...] [--allow-browser <check-id> ...] [--allow-server]
+                             Run a planned verification (explicit permission for checks and servers)
   verify show <run-id>       Show a verification run and its verdicts
 
 Requirement extraction providers:

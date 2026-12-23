@@ -70,7 +70,7 @@ The project uses native JavaScript modules and Node's built-in test runner, so t
 - `agent-qa verify discover [--json]` lists project test scripts and test files without running them.
 - `agent-qa verify map <run-id> <requirement-id> <criterion-number> <test-id>` maps a discovered test to one acceptance criterion.
 - `agent-qa verify browser map <run-id> <requirement-id> <criterion-number> <recipe.json>` maps a JSON browser recipe to one acceptance criterion.
-- `agent-qa verify run <run-id>` validates and runs a planned verification. Project test commands and browser checks need explicit permission for each check.
+- `agent-qa verify run <run-id>` validates and runs a planned verification. Project test commands, browser checks, and managed development server commands need explicit permission.
 - `agent-qa verify show <run-id>` shows the plan, verdicts, and evidence references.
 
 ## Original task capture
@@ -363,7 +363,7 @@ The CLI uses `src/requirements/providers/index.js` to find providers. Ollama is 
 - Agent QA reports Gemini rate limits and service errors. It does not retry automatically. Wait and run `generate` again later.
 - The extractor flags vague instructions and conflicts. It does not ask the developer interactive questions or resolve conflicts for you.
 - Review and edit the JSON before approval. Validation checks structure and trace links, not whether the requirements are correct.
-- The verification engine supports read-only file inspection, manual review, explicitly mapped project tests, and explicit browser recipes when Playwright and Chromium are installed. Arbitrary project commands and automatic task-completion decisions are not implemented yet.
+- The verification engine supports read-only file inspection, manual review, explicitly mapped project tests, and explicit browser recipes when Playwright and Chromium are installed. Stage 6.3 can also start and stop the configured development server for browser checks after explicit permission. Arbitrary project commands and automatic task-completion decisions are not implemented yet.
 - Google Antigravity prompt capture still has the `PreInvocation` limitation described above.
 
 ### Testing requirement extraction
@@ -635,11 +635,14 @@ This integration is automatic after workspace trust. Antigravity blocks workspac
 
 Run `agent-qa integrations status` to check the installation and working state. Run `agent-qa integrations remove` to remove the Agent QA hook and script.
 
-## Browser verification (Stage 6.3 Phase 1)
+## Browser verification (Stage 6.3)
 
-Stage 6.3 Phase 1 adds a separate `browser` verification method. Agent QA opens an already-running local web application with Playwright and Chromium, runs an approved JSON recipe, and records evidence. Existing methods and runs keep working. Playwright is optional and loaded only when a browser check runs. Agent QA never installs Playwright or browsers.
+Stage 6.3 adds a separate `browser` verification method. Agent QA opens a local web application with Playwright and Chromium, runs an approved JSON recipe, and records evidence. Existing methods and runs keep working. Playwright is optional and loaded only when a browser check runs. Agent QA never installs Playwright or browsers.
 
-Phase 1 does not start or stop application servers. It does not run `developmentServer.command` from project configuration. Set `server.mode` to `"existing"` and start the application yourself.
+A browser run uses one of two server modes in `plan.json`:
+
+- `"existing"` (default): Agent QA connects to a local application that you started yourself. It does not run `developmentServer.command` and does not stop the server.
+- `"managed"`: Agent QA asks permission, starts the configured `developmentServer.command` from `.agent-qa/config.json`, waits until `browser.baseUrl` responds, runs the browser checks, and stops only the process tree it started. It handles server failures, timeouts, early exits, browser failures, and cleanup.
 
 ### Install Playwright
 
@@ -667,6 +670,55 @@ Agent QA looks for `playwright` in the target project folder first, then in its 
 ```
 
 Set `browser.baseUrl` to a fixed local origin before mapping a recipe, for example `http://127.0.0.1:4173/`. The base URL must use `http://` or `https://` with host `localhost`, `127.0.0.1`, or `::1`. It must have only the root path `/`, with no query, hash, or credentials. `timeoutMs` must be from 1000 to 120000. The default is 30000.
+
+`browser.server.mode` must be `"existing"` or `"managed"`. To start the configured development server automatically, edit the plan and set managed mode:
+
+```json
+"browser": {
+  "engine": "playwright",
+  "browser": "chromium",
+  "server": { "mode": "managed", "readinessTimeoutMs": 30000 },
+  "baseUrl": "http://127.0.0.1:4173/",
+  "timeoutMs": 30000
+}
+```
+
+`readinessTimeoutMs` is optional and must be from 1000 to 120000. The default is 30000. The plan cannot set or change the server command. Agent QA always reads the command from `.agent-qa/config.json` so a plan cannot inject a new command.
+
+### Managed development server
+
+`agent-qa init` saves a detected server command in `.agent-qa/config.json`, or you can edit it. For example:
+
+```json
+"developmentServer": {
+  "command": "npm run dev",
+  "source": "user"
+}
+```
+
+A managed server runs once per verification run, and only when at least one browser check is mapped and `browser.server.mode` is `"managed"`. Existing server mode never reads or runs the command.
+
+The configured command runs with these controls:
+
+- Agent QA asks for explicit permission before it starts the server. The prompt shows the exact command, executable, arguments, working directory, environment names, base URL, readiness timeout, and the browser checks that need the server.
+- Only `y` or `yes` grants permission. For automation, `--allow-server` grants permission for the configured server in that command only. Permission is not saved to project configuration, the plan, or earlier runs.
+- The command must be a simple executable name with arguments, such as `npm run dev` or `node server.js --port 4173`. Shell operators and substitution characters (`;`, `&`, `|`, `<`, `>`, `^`, `%`, `!`, `$`, parentheses, braces, backticks), newlines, paths as the executable, and unmatched quotes are rejected.
+- Shell and script hosts such as `cmd`, `powershell`, `pwsh`, `bash`, and `sh` are rejected. Inline code flags such as `node -e` and `python -c` are rejected. Put server code in a project file instead.
+- The executable is resolved on `PATH` from the initialized project folder. On Windows, `.cmd` and `.bat` shims run through `cmd.exe /d /s /c` with `shell: false`, fixed quoting, and validated arguments. On macOS and Linux, the command runs directly with `shell: false`.
+- The server uses the minimal environment allowlist: `PATH`, `HOME`, `USERPROFILE`, `TEMP`, `TMP`, `SystemRoot`, `ComSpec`, `PATHEXT`, locale, timezone, and `NODE_ENV` when present. API keys, tokens, passwords, and other secret variables are not passed.
+- Before starting, Agent QA checks whether `browser.baseUrl` already has a listening process. If it does, Agent QA does not start the server and does not stop the other process. The browser checks get `NOT TESTED`; use `"existing"` mode for a manually started server or choose a free local port.
+- Agent QA starts the server and waits for readiness by sending repeated local HTTP `GET` requests to `browser.baseUrl` until any HTTP response arrives or `readinessTimeoutMs` expires. The readiness request does not follow redirects.
+- After all browser checks, including after failures or permission denials, Agent QA stops only the process tree it started. On Windows it uses `taskkill /PID <pid> /T /F`. On macOS and Linux it sends `SIGTERM` to the process group it created, then `SIGKILL` if needed. It never stops a server it did not start.
+- Server standard output and standard error are captured up to 16 KiB per stream, redacted, and truncated. They are saved only in the ignored evidence folder.
+
+A server lifecycle evidence item records the mode, base URL, configured command, executable, resolved executable, arguments, working directory, Windows wrapper when used, environment policy and passed variable names, permission decision, whether Agent QA started the process, start and ready timestamps, readiness probes and duration, process ID, exit code and signal, stop method and result, redacted logs, and any error. The evidence item is linked to the browser checks that used the server.
+
+Server failures map to verdicts like this:
+
+- `NOT TESTED`: server permission was denied, no command is configured, the command is unsafe or invalid, the executable is missing, or the port is already in use. Browser actions do not run.
+- `NEEDS REVIEW`: the server failed to start, exited before it was ready, or did not become ready before the timeout. Browser actions do not run.
+- `NEEDS REVIEW`: a browser check passed, but Agent QA could not stop the server process tree it started, or the server exited before Agent QA stopped it.
+- Server mode does not make a screenshot or a failed browser assertion pass. Browser assertion and evidence rules still apply.
 
 ### Browser recipes
 
@@ -726,9 +778,11 @@ Mapping a browser recipe changes that criterion to the `browser` method. If the 
 
 ### Permission
 
-Before each browser check, `verify run` shows the requirement, acceptance criterion, exact local URL, every ordered action and assertion, synthetic test data, and timeout. It asks for permission. Only `y` or `yes` grants permission. A denial records a blocked check, runs no browser actions, and gives the requirement `NOT TESTED`.
+A managed development server asks for permission before the server command runs. The prompt shows the command, executable, arguments, working directory, environment names, base URL, readiness timeout, and affected browser checks. A denial records the blocked browser checks without starting the server, and gives the affected requirements `NOT TESTED`.
 
-For automation, `--allow-browser <check-id>` grants permission for one specific check in that command. Repeat the option for more checks. Permission is not saved to project configuration, the plan, or earlier runs. Each new verification run needs permission again.
+Before each browser check, `verify run` shows the requirement, acceptance criterion, exact local URL, every ordered action and assertion, synthetic test data, and timeout. It asks for permission. When a managed server is used, the prompt notes that Agent QA started the server and will stop it after the checks. Only `y` or `yes` grants permission. A denial records a blocked check, runs no browser actions, and gives the requirement `NOT TESTED`.
+
+For automation, `--allow-browser <check-id>` grants permission for one specific browser check in that command. Repeat the option for more checks. `--allow-server` grants permission for the configured managed development server in that command. Permission is not saved to project configuration, the plan, or earlier runs. Each new verification run needs permission again.
 
 ### Browser security
 
@@ -739,44 +793,53 @@ For automation, `--allow-browser <check-id>` grants permission for one specific 
 - Recipes must use synthetic test data only. Do not put real credentials or private data in a recipe.
 - Sensitive fill values, password-like locator names or labels, and detected `input[type=password]` fields are redacted from saved evidence. The permission prompt still shows the synthetic test data so you can review it before approval.
 - Password fields are masked in screenshots. Agent QA never saves cookies, storage contents, or password field values.
-- Limits include 30 steps per recipe, a 64 KiB recipe file, a 4000-character page-text snippet, 1000-character evidence text fields, a 5 MiB screenshot limit, 50 error entries, a 1 to 120 second check timeout, and a 180 second total execution limit per check.
+- Managed server commands come only from `.agent-qa/config.json`, are validated, run with `shell: false`, and use the minimal environment allowlist. Shell hosts, shell operators, and inline code flags are rejected.
+- Agent QA stops only a process tree it started for the current run. It checks the port before starting and leaves any existing listener alone.
+- Server logs are redacted and truncated before they are saved in evidence or reports.
+- Limits include 30 steps per recipe, a 64 KiB recipe file, a 4000-character page-text snippet, 1000-character evidence text fields, a 5 MiB screenshot limit, 50 error entries, a 1 to 120 second check timeout, a 180 second total execution limit per check, 30 server arguments, a 500-character server command, 16 KiB per server log stream, and a 1 to 120 second server readiness timeout.
 
-The permission prompt and route blocking reduce risk, but browser checks still run against your local application. This is not a security sandbox.
+The permission prompt, route blocking, and command validation reduce risk, but browser checks and managed development servers still run on your machine with your operating system permissions. This is not a security sandbox.
 
 ### Browser evidence and verdicts
 
-Each browser evidence file records the URL and page title, ordered actions, assertion outcomes with expected and observed values, a visible page-text snippet, console errors, uncaught page errors, failed requests, HTTP error responses, blocked requests, policy violations, permission decision, timestamps, and screenshot references.
+Each browser evidence file records the URL and page title, ordered actions, assertion outcomes with expected and observed values, a visible page-text snippet, console errors, uncaught page errors, failed requests, HTTP error responses, blocked requests, policy violations, permission decision, timestamps, screenshot references, and the managed server status when one was used.
+
+Each managed server run also writes a `development-server` evidence item. It records command details, environment policy, permission decision, readiness, process exit details, cleanup result, redacted logs, and errors. Evidence integrity checks cover binary screenshots and JSON evidence.
 
 Screenshots are saved as binary artifacts in the run evidence folder with SHA-256 hashes and integrity checks. A screenshot is captured after each check and after a failed assertion when possible. Password fields are masked. A screenshot alone never gives `PASS`.
 
-- `PASS`: direct browser assertions satisfy every mapped acceptance criterion and there are no unexpected browser errors, failed requests, blocked requests, HTTP error responses, or incomplete evidence. Material unresolved scope questions still prevent `PASS`. Non-blocking missing information does not prevent `PASS`.
+- `PASS`: direct browser assertions satisfy every mapped acceptance criterion and there are no unexpected browser errors, failed requests, blocked requests, HTTP error responses, or incomplete evidence. For managed servers, the server became ready and Agent QA stopped the process tree it started. Material unresolved scope questions still prevent `PASS`. Non-blocking missing information does not prevent `PASS`.
 - `FAIL`: a direct assertion shows that required behavior is missing or incorrect.
-- `NEEDS REVIEW`: a timeout, ambiguous selector, unexpected browser error, failed request, HTTP error response, blocked request, incomplete evidence, or screenshot failure occurred.
-- `NOT TESTED`: permission was denied, Playwright is unavailable, Chromium is unavailable, a prerequisite is missing, or the recipe cannot be used.
+- `NEEDS REVIEW`: a timeout, ambiguous selector, unexpected browser error, failed request, HTTP error response, blocked request, incomplete evidence, screenshot failure, server start failure, server early exit, readiness timeout, or server cleanup failure occurred.
+- `NOT TESTED`: browser permission or server permission was denied, Playwright is unavailable, Chromium is unavailable, `developmentServer.command` is missing or invalid, the server executable is missing, the port is already in use, a prerequisite is missing, or the recipe cannot be used.
 
-The JSON and Markdown reports include a `## Browser verification evidence` section with configurations, recipes, assertion outcomes, browser errors, screenshots, paths, and hashes. `verify show` prints browser recipes before execution and browser evidence after execution. Completed-run protection still refuses to run or overwrite a completed run.
+The JSON and Markdown reports include a `## Browser verification evidence` section and a `## Development server evidence` section. They list server configuration, commands, permission decisions, readiness, process details, cleanup results, redacted logs, recipes, assertion outcomes, browser errors, screenshots, paths, hashes, and browser server-mode limitations. `verify show` prints browser configuration and recipes before execution, and browser and development server evidence after execution. Completed-run protection still refuses to run or overwrite a completed run.
 
 ### Browser limitations
 
-- Phase 1 supports an existing local server only. It does not start or stop servers, and it does not run the configured development server command.
-- Chromium is the only supported browser in this phase.
+- Existing server mode assumes you started the local application yourself. Managed server mode starts one configured command from the initialized project folder. Monorepo packages, environment variable files, multiple servers, and server shutdown hooks beyond process-tree termination are not supported.
+- Server readiness means the local base URL returned an HTTP response. It does not prove that the application is healthy or that every route works. Browser checks and assertions still provide the direct evidence.
+- Managed server commands run only after explicit permission and only use the minimal environment allowlist. A dev server that needs extra environment variables must read them from a local mechanism that does not rely on Agent QA passing secrets.
+- Chromium is the only supported browser.
 - Recipes must use semantic locators. CSS selectors, XPath, arbitrary JavaScript, uploads, and downloads are not supported.
 - Automatic browser recipe generation is not implemented. Recipes are written or reviewed by a person.
-- Evidence text is truncated at the documented limits. Large pages, long errors, and many network events keep only the first entries.
-- The optional real-browser integration test runs only when Playwright and Chromium are installed. Otherwise it is skipped with the setup reason.
+- Evidence text is truncated at the documented limits. Large pages, long errors, server logs, and many network events keep only the first entries.
+- The optional real-browser integration tests run only when Playwright and Chromium are installed. They include an existing-server test and a managed-server test. Otherwise they are skipped with the setup reason.
 
 ### Testing browser verification with the demo login app
 
 The demo app is at `C:\Users\rajan\Desktop\QA-Integration-Tests\Codex`. Do not edit or delete its existing `.agent-qa` tasks, requirements, or approval records. Creating a new verification run adds new files under `.agent-qa` and leaves the existing records unchanged.
 
-1. Start the demo app manually in one terminal:
+Choose one server mode for the new run. Existing mode keeps the manual server workflow. Managed mode lets Agent QA start and stop the configured demo app command.
+
+1. Optional: for existing mode, start the demo app manually in one terminal:
 
 ```powershell
 Set-Location "C:\Users\rajan\Desktop\QA-Integration-Tests\Codex"
 npm start
 ```
 
-Leave it running at `http://127.0.0.1:4173`.
+Leave it running at `http://127.0.0.1:4173`. For managed mode, do not start the app manually. Check that `.agent-qa/config.json` has `"developmentServer": { "command": "npm start" }`. If it does not, edit that local configuration value. Keep the existing tasks, requirements, and approval records unchanged.
 
 2. Optional: install Playwright and Chromium in the demo app folder so Agent QA can use them from the target project:
 
@@ -792,7 +855,7 @@ npx playwright install chromium
 agent-qa verify plan task-964384cf-c2a9-48e9-ac46-88a1deb5638b
 ```
 
-4. Edit the new run's `.agent-qa/verification-runs/<run-id>/plan.json` and set `browser.baseUrl` to `http://127.0.0.1:4173/`.
+4. Edit the new run's `.agent-qa/verification-runs/<run-id>/plan.json` and set `browser.baseUrl` to `http://127.0.0.1:4173/`. For existing mode leave `browser.server` as `{ "mode": "existing" }`. For managed mode set `browser.server` to `{ "mode": "managed", "readinessTimeoutMs": 30000 }`.
 
 5. Save these recipes as separate JSON files. They match the approved requirements for the demo login page.
 
@@ -854,7 +917,7 @@ agent-qa verify browser map <run-id> REQ-002 2 password-field.json
 agent-qa verify browser map <run-id> REQ-003 1 password-reset-link.json
 ```
 
-7. Review the checks with `agent-qa verify show <run-id>`, then run `agent-qa verify run <run-id>` and approve each browser prompt. Use `--allow-browser <check-id>` for a specific check if needed.
+7. Review the checks with `agent-qa verify show <run-id>`. For managed mode, `verify show` also prints the configured development server command and readiness timeout. Then run `agent-qa verify run <run-id>`. In managed mode, approve the development server prompt first, then approve each browser prompt. Use `--allow-server` for the configured managed server and `--allow-browser <check-id>` for a specific browser check if needed. Agent QA starts the demo app, runs the browser checks, and stops the demo app process tree when the run ends.
 
 8. Run `agent-qa verify show <run-id>` and open the JSON and Markdown reports in `.agent-qa/reports/`. With all checks approved, `REQ-001` and `REQ-002` can get `PASS`. `REQ-003` keeps `NEEDS REVIEW` because its approved requirement has a blocking ambiguity about the password reset destination, even when its browser assertion passes.
 

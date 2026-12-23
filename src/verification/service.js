@@ -16,7 +16,11 @@ import {
 } from "./constants.js";
 import { createEvidenceStore, evidenceDirectory } from "./evidence.js";
 import { VerificationError } from "./errors.js";
-import { validateLocalBaseUrl } from "./browser/policy.js";
+import {
+  BROWSER_SERVER_MODE_MANAGED,
+  DEFAULT_SERVER_READINESS_TIMEOUT_MS,
+  validateLocalBaseUrl,
+} from "./browser/policy.js";
 import {
   validateBrowserCheckTimeout,
   validateBrowserPlanSection,
@@ -25,6 +29,15 @@ import {
 import { getVerificationMethod } from "./methods/index.js";
 import { aggregateRequirementMethod, buildPlan, validatePlan } from "./planner.js";
 import { discoverProjectTests } from "./project-tests/discovery.js";
+import {
+  parseDevelopmentServerCommand,
+  resolveDevelopmentServerCommand,
+} from "./server/command.js";
+import {
+  applyResolvedDevelopmentServerCommand,
+  createDevelopmentServerRecord,
+  startDevelopmentServer as startDevelopmentServerDefault,
+} from "./server/lifecycle.js";
 import { buildVerificationReport } from "./report.js";
 import {
   RUN_PLAN_FILE,
@@ -66,6 +79,116 @@ async function pathExists(path) {
   } catch (error) {
     if (error.code === "ENOENT") return false;
     throw error;
+  }
+}
+
+function collectBrowserChecks(plan) {
+  const checks = [];
+  for (const planRequirement of Array.isArray(plan?.requirements) ? plan.requirements : []) {
+    for (const planCriterion of Array.isArray(planRequirement?.criteria)
+      ? planRequirement.criteria
+      : []) {
+      if (planCriterion.method !== VERIFICATION_METHODS.BROWSER) continue;
+      for (const check of Array.isArray(planCriterion.checks) ? planCriterion.checks : []) {
+        checks.push({
+          requirementId: planRequirement.requirementId,
+          criterionIndex: planCriterion.index,
+          checkId: check.id,
+        });
+      }
+    }
+  }
+  return checks;
+}
+
+function classifyServerFailure(code, message) {
+  const detail =
+    typeof message === "string" && message.length > 0
+      ? message
+      : "The development server could not be started.";
+  switch (code) {
+    case "SERVER_PORT_IN_USE":
+      return {
+        outcome: "blocked",
+        result: "port-in-use",
+        status: "port-in-use",
+        summary:
+          "Browser checks were not run because the configured local base URL is already in use by another process. Agent QA did not start or stop that process. Use browser.server.mode \"existing\" for a manually started server, or choose a free local port.",
+      };
+    case "SERVER_READINESS_TIMEOUT":
+      return {
+        outcome: "inconclusive",
+        result: "timeout",
+        status: "readiness-timeout",
+        summary:
+          "Browser checks were not run because the development server did not become ready before the readiness timeout.",
+      };
+    case "SERVER_EXITED_EARLY":
+      return {
+        outcome: "inconclusive",
+        result: "exited-early",
+        status: "exited-early",
+        summary:
+          "Browser checks were not run because the development server exited before it was ready.",
+      };
+    case "SERVER_EXECUTABLE_NOT_FOUND":
+      return {
+        outcome: "blocked",
+        result: "executable-not-found",
+        status: "executable-not-found",
+        summary: `Browser checks were not run because the development server executable was not found on PATH: ${detail}`,
+      };
+    case "SERVER_COMMAND_INVALID":
+      return {
+        outcome: "blocked",
+        result: "command-invalid",
+        status: "command-invalid",
+        summary: `Browser checks were not run because the development server command is not valid: ${detail}`,
+      };
+    case "SERVER_NOT_CONFIGURED":
+      return {
+        outcome: "blocked",
+        result: "not-configured",
+        status: "not-configured",
+        summary:
+          "Browser checks were not run because developmentServer.command is not configured in .agent-qa/config.json.",
+      };
+    default:
+      return {
+        outcome: "inconclusive",
+        result: "start-failed",
+        status: "start-failed",
+        summary: `Browser checks were not run because the development server could not start: ${detail}`,
+      };
+  }
+}
+
+function buildDevelopmentServerSummary(result, record) {
+  switch (result) {
+    case "ready":
+      return "Development server started, became ready, and was stopped by Agent QA.";
+    case "permission-denied":
+      return "Development server was not started because permission was denied.";
+    case "not-configured":
+      return "Development server was not started because developmentServer.command is not configured.";
+    case "command-invalid":
+      return "Development server was not started because the configured command is not valid or safe.";
+    case "executable-not-found":
+      return "Development server was not started because the executable was not found on PATH.";
+    case "port-in-use":
+      return "Development server was not started because the local base URL is already in use by another process. Agent QA did not stop that process.";
+    case "timeout":
+      return "Development server did not become ready before the readiness timeout.";
+    case "exited-early":
+      return "Development server exited before it was ready.";
+    case "start-failed":
+      return "Development server process could not start.";
+    case "cleanup-failed":
+      return "Development server started and became ready, but Agent QA could not confirm that it stopped the process tree it started.";
+    case "exited-unexpectedly":
+      return "Development server exited after it became ready and before Agent QA stopped it.";
+    default:
+      return record?.error?.message ?? "Development server lifecycle recorded.";
   }
 }
 
@@ -558,13 +681,15 @@ export async function executeVerificationRun({
   now = () => new Date(),
   authorizeTest = null,
   authorizeBrowser = null,
+  authorizeServer = null,
   loadPlaywright = undefined,
   browserSessionFactory = null,
+  startDevelopmentServer = startDevelopmentServerDefault,
   env = process.env,
   platform = process.platform,
   maxOutputBytes = undefined,
 }) {
-  await requireInitialized(cwd);
+  const projectConfig = await requireInitialized(cwd);
   const run = await readVerificationRun(cwd, runId);
   if (run.status === VERIFICATION_RUN_STATUS.COMPLETED) {
     throw new VerificationError(
@@ -649,8 +774,236 @@ export async function executeVerificationRun({
   }
 
   const evidenceStore = await createEvidenceStore({ cwd, runId, now });
-  const verdicts = [];
-  for (const requirement of snapshot.requirements) {
+  const rootDirectory = resolve(cwd);
+  const browserSection =
+    plan.browser && typeof plan.browser === "object" && !Array.isArray(plan.browser)
+      ? plan.browser
+      : {};
+  const serverSection =
+    browserSection.server &&
+    typeof browserSection.server === "object" &&
+    !Array.isArray(browserSection.server)
+      ? browserSection.server
+      : {};
+  const serverMode = serverSection.mode ?? "existing";
+  const affectedBrowserChecks = collectBrowserChecks(plan);
+  const usesManagedServer =
+    serverMode === BROWSER_SERVER_MODE_MANAGED && affectedBrowserChecks.length > 0;
+  let serverHandle = null;
+  let serverRecord = null;
+  let serverPermission = {
+    required: false,
+    requested: false,
+    granted: false,
+    mode: "not-requested",
+    decidedAt: null,
+  };
+  let serverFailure = null;
+  let serverInfo = null;
+  let serverResult = null;
+  let serverError = null;
+  let cleanupProblem = null;
+
+  if (usesManagedServer) {
+    const baseValidation = validateLocalBaseUrl(browserSection.baseUrl);
+    const readinessTimeoutMs = Number.isInteger(serverSection.readinessTimeoutMs)
+      ? serverSection.readinessTimeoutMs
+      : DEFAULT_SERVER_READINESS_TIMEOUT_MS;
+    const rawCommand = projectConfig?.developmentServer?.command;
+    serverRecord = createDevelopmentServerRecord({
+      command: typeof rawCommand === "string" ? rawCommand : null,
+      cwd: rootDirectory,
+      baseUrl: baseValidation.valid ? baseValidation.normalized : browserSection.baseUrl,
+      readinessTimeoutMs,
+      now,
+    });
+    serverPermission = {
+      required: true,
+      requested: false,
+      granted: false,
+      mode: "not-requested",
+      decidedAt: null,
+    };
+    const markServerFailure = ({ outcome, result, code, message, summary, policyRule }) => {
+      serverResult = result;
+      serverError = {
+        code: code ?? `SERVER_${result.toUpperCase().replace(/-/g, "_")}`,
+        message: message ?? summary,
+      };
+      serverFailure = {
+        outcome,
+        result: `server-${result}`,
+        summary,
+        policy: { rule: policyRule ?? `server-${result}`, message: summary },
+        error: { ...serverError },
+      };
+      serverInfo = {
+        mode: "managed",
+        result: serverFailure.result,
+        startedByAgentQa: serverRecord?.startedByAgentQa === true,
+      };
+    };
+    if (typeof rawCommand !== "string" || rawCommand.trim().length === 0) {
+      serverRecord.status = "not-configured";
+      serverRecord.stop.completed = true;
+      markServerFailure({
+        outcome: "blocked",
+        result: "not-configured",
+        code: "SERVER_NOT_CONFIGURED",
+        message: "developmentServer.command is not configured in .agent-qa/config.json.",
+        summary:
+          "Browser checks were not run because developmentServer.command is not configured in .agent-qa/config.json. Run 'agent-qa init' or edit the configuration to set a development server command.",
+      });
+      serverRecord.error = { ...serverError };
+    } else {
+      const parsed = parseDevelopmentServerCommand(rawCommand);
+      if (!parsed.valid) {
+        serverRecord.command.requested = rawCommand.trim();
+        serverRecord.stop.completed = true;
+        const result =
+          parsed.code === "SERVER_NOT_CONFIGURED" ? "not-configured" : "command-invalid";
+        serverRecord.status = result;
+        markServerFailure({
+          outcome: "blocked",
+          result,
+          code: parsed.code,
+          message: parsed.error,
+          summary: `Browser checks were not run because the development server command is not valid: ${parsed.error}`,
+        });
+        serverRecord.error = { ...serverError };
+      } else {
+        const resolved = await resolveDevelopmentServerCommand({
+          parsed,
+          cwd: rootDirectory,
+          env,
+          platform,
+        });
+        if (!resolved.valid) {
+          serverRecord.command.requested = parsed.displayCommand;
+          serverRecord.command.requestedExecutable = parsed.executable;
+          serverRecord.command.requestedArgs = [...parsed.args];
+          const result =
+            resolved.code === "SERVER_EXECUTABLE_NOT_FOUND"
+              ? "executable-not-found"
+              : "command-invalid";
+          serverRecord.status = result;
+          serverRecord.stop.completed = true;
+          markServerFailure({
+            outcome: "blocked",
+            result,
+            code: resolved.code,
+            message: resolved.error,
+            summary: `Browser checks were not run because the development server command could not be used: ${resolved.error}`,
+          });
+          serverRecord.error = { ...serverError };
+        } else {
+          applyResolvedDevelopmentServerCommand(serverRecord, parsed, resolved);
+          const request = {
+            serverId: "development-server",
+            mode: "managed",
+            command: parsed.displayCommand,
+            requestedExecutable: resolved.requestedExecutable,
+            resolvedExecutable: resolved.resolvedExecutable,
+            args: [...resolved.requestedArgs],
+            spawnExecutable: resolved.executable,
+            spawnArgs: [...resolved.args],
+            cwd: resolved.cwd,
+            windowsWrapper: resolved.windowsWrapper,
+            shell: false,
+            environment: resolved.environment,
+            baseUrl: baseValidation.normalized,
+            readinessUrl: baseValidation.normalized,
+            readinessTimeoutMs,
+            browserChecks: affectedBrowserChecks.map((entry) => ({ ...entry })),
+            stopPolicy: "Agent QA stops only the development server process tree it started.",
+          };
+          let decision = { granted: false, mode: "no-handler" };
+          if (typeof authorizeServer === "function") {
+            try {
+              const answer = await authorizeServer(request);
+              if (answer === true) {
+                decision = { granted: true, mode: "callback" };
+              } else if (answer === false) {
+                decision = { granted: false, mode: "callback" };
+              } else if (answer && typeof answer === "object") {
+                decision = {
+                  granted: answer.granted === true,
+                  mode: typeof answer.mode === "string" ? answer.mode : "callback",
+                };
+              }
+            } catch {
+              decision = { granted: false, mode: "prompt-error" };
+            }
+          }
+          serverPermission = {
+            required: true,
+            requested: true,
+            granted: decision.granted,
+            mode: decision.mode,
+            decidedAt: toIso(now),
+          };
+          if (!serverPermission.granted) {
+            serverRecord.status = "permission-denied";
+            serverRecord.stop.completed = true;
+            markServerFailure({
+              outcome: "blocked",
+              result: "permission-denied",
+              code: "SERVER_PERMISSION_DENIED",
+              message: "Permission to start the development server was denied.",
+              summary:
+                "Browser checks were not run because permission to start the development server was denied.",
+              policyRule: "permission-denied",
+            });
+            serverRecord.error = { ...serverError };
+          } else {
+            try {
+              serverHandle = await startDevelopmentServer({
+                command: rawCommand,
+                cwd: rootDirectory,
+                baseUrl: baseValidation.normalized,
+                readinessTimeoutMs,
+                platform,
+                env,
+                now,
+              });
+              serverRecord = serverHandle?.record ?? serverRecord;
+              serverRecord.status = "ready";
+              serverResult = "ready";
+              serverInfo = {
+                mode: "managed",
+                result: "ready",
+                startedByAgentQa: serverRecord.startedByAgentQa === true,
+                startedAt: serverRecord.startedAt,
+                readyAt: serverRecord.readyAt,
+                readinessDurationMs: serverRecord.readinessDurationMs,
+                readinessTimeoutMs,
+                baseUrl: baseValidation.normalized,
+              };
+            } catch (error) {
+              const code = error?.code ?? "SERVER_START_FAILED";
+              if (error?.details?.record) serverRecord = error.details.record;
+              const classified = classifyServerFailure(code, error?.message);
+              markServerFailure({
+                outcome: classified.outcome,
+                result: classified.result,
+                code,
+                message: error?.message ?? classified.summary,
+                summary: classified.summary,
+              });
+              if (!serverRecord.error) serverRecord.error = { ...serverError };
+              if (!serverRecord.status || serverRecord.status === "not-started") {
+                serverRecord.status = classified.status;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const requirementEvaluations = [];
+  try {
+    for (const requirement of snapshot.requirements) {
     const planRequirement = plan.requirements.find(
       (entry) => entry.requirementId === requirement.id,
     );
@@ -706,6 +1059,8 @@ export async function executeVerificationRun({
               now,
               loadPlaywright,
               browserSessionFactory,
+              serverFailure,
+              serverInfo,
             });
           } catch (error) {
             methodResult = {
@@ -901,15 +1256,125 @@ export async function executeVerificationRun({
       });
     }
 
-    verdicts.push(
-      evaluateRequirement({
+      requirementEvaluations.push({
         requirement,
         planRequirement,
         criteriaResults,
-        requirementSet: snapshot,
-      }),
-    );
+      });
+    }
+  } finally {
+    if (serverHandle) {
+      try {
+        await serverHandle.stop();
+      } catch (error) {
+        serverRecord = serverHandle.record ?? serverRecord;
+        if (serverRecord) {
+          serverRecord.stop = {
+            ...(serverRecord.stop ?? {}),
+            attempted: true,
+            completed: false,
+            error: error?.message ?? "The development server stop command failed.",
+          };
+        }
+      }
+      serverRecord = serverHandle.record ?? serverRecord;
+      const stop = serverRecord?.stop ?? {};
+      if (stop.completed !== true) {
+        cleanupProblem =
+          "The development server process tree could not be confirmed stopped, so this criterion needs review.";
+        serverResult = "cleanup-failed";
+        serverError = {
+          code: "SERVER_CLEANUP_FAILED",
+          message:
+            stop.error ??
+            "Agent QA could not confirm that the development server process tree stopped.",
+        };
+        if (serverRecord) {
+          serverRecord.status = "stop-failed";
+          serverRecord.error = serverRecord.error ?? { ...serverError };
+          if (serverRecord.stop) serverRecord.stop.error = stop.error ?? serverError.message;
+        }
+      } else if (serverRecord?.exitedBeforeStop === true) {
+        cleanupProblem =
+          "The development server exited before Agent QA stopped it, so this criterion needs review.";
+        serverResult = "exited-unexpectedly";
+        serverError = {
+          code: "SERVER_EXITED_UNEXPECTEDLY",
+          message:
+            "The development server exited after it became ready and before Agent QA stopped it.",
+        };
+        if (serverRecord) {
+          serverRecord.status = "exited-unexpectedly";
+          serverRecord.error = serverRecord.error ?? { ...serverError };
+        }
+      } else {
+        serverResult = "ready";
+      }
+      serverInfo = {
+        ...(serverInfo ?? { mode: "managed" }),
+        result: serverResult === "ready" ? "ready" : `server-${serverResult}`,
+      };
+    }
   }
+
+  if (usesManagedServer && serverRecord) {
+    const result = serverResult ?? "unknown";
+    let serverSummary = buildDevelopmentServerSummary(result, serverRecord);
+    if (
+      result !== "ready" &&
+      ![
+        "permission-denied",
+        "not-configured",
+        "command-invalid",
+        "executable-not-found",
+        "port-in-use",
+      ].includes(result) &&
+      serverRecord.stop?.attempted === true &&
+      serverRecord.stop?.completed === false
+    ) {
+      serverSummary += " Cleanup did not complete.";
+    }
+    await evidenceStore.add({
+      kind: "development-server",
+      method: VERIFICATION_METHODS.BROWSER,
+      requirementIds: [
+        ...new Set(affectedBrowserChecks.map((entry) => entry.requirementId)),
+      ],
+      checkIds: affectedBrowserChecks.map((entry) => entry.checkId),
+      criterionIndex: null,
+      summary: serverSummary,
+      data: {
+        ...serverRecord,
+        permission: { ...serverPermission },
+        result,
+        error: serverRecord.error ?? serverError ?? null,
+        browserChecks: affectedBrowserChecks.map((entry) => ({ ...entry })),
+      },
+    });
+  }
+
+  if (cleanupProblem) {
+    for (const evaluation of requirementEvaluations) {
+      for (const criterionResult of evaluation.criteriaResults) {
+        if (
+          criterionResult.method === VERIFICATION_METHODS.BROWSER &&
+          criterionResult.outcome === "pass"
+        ) {
+          criterionResult.outcome = "inconclusive";
+          criterionResult.summary = `${criterionResult.summary} ${cleanupProblem}`.trim();
+        }
+      }
+    }
+  }
+
+  const verdicts = requirementEvaluations.map(({ requirement, planRequirement, criteriaResults }) =>
+    evaluateRequirement({
+      requirement,
+      planRequirement,
+      criteriaResults,
+      requirementSet: snapshot,
+    }),
+  );
 
   const evidenceIndex = await evidenceStore.writeIndex();
   const evidenceBundle = { ...evidenceStore.bundle(), index: evidenceIndex };

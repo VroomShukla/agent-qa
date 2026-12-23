@@ -3,6 +3,7 @@ import {
   BROWSER_ENGINE,
   BROWSER_NAME,
   BROWSER_SERVER_MODE,
+  BROWSER_SERVER_MODES,
   BROWSER_SETUP_INSTRUCTIONS,
   DEFAULT_BROWSER_TIMEOUT_MS,
   MAX_BROWSER_TIMEOUT_MS,
@@ -81,6 +82,8 @@ export const browserMethod = {
     loadPlaywright = loadDefaultPlaywright,
     browserSessionFactory = null,
     maxTotalMs = MAX_BROWSER_TOTAL_MS,
+    serverFailure = null,
+    serverInfo = null,
   }) {
     const clock = typeof now === "function" ? now : () => new Date();
     const startedIso = toIso(clock);
@@ -141,6 +144,7 @@ export const browserMethod = {
         criterion: criterionText,
         checkId: check?.id ?? "unknown",
         browser: { engine, name: browserName, serverMode },
+        ...(serverInfo ? { server: serverInfo } : {}),
         baseUrl: baseValidation.valid
           ? baseValidation.normalized
           : typeof browserSection.baseUrl === "string"
@@ -219,21 +223,21 @@ export const browserMethod = {
     if (engine !== BROWSER_ENGINE || browserName !== BROWSER_NAME) {
       return blockedReturn({
         result: "missing-prerequisite",
-        summary: `Browser check was not run because ${engine}/${browserName} is not supported. Stage 6.3 Phase 1 uses Playwright with Chromium.`,
+        summary: `Browser check was not run because ${engine}/${browserName} is not supported. Stage 6.3 uses Playwright with Chromium.`,
         policy: {
           rule: "unsupported-browser",
           message: "Only Playwright with Chromium is supported.",
         },
       });
     }
-    if (serverMode !== BROWSER_SERVER_MODE) {
+    if (!BROWSER_SERVER_MODES.includes(serverMode)) {
       return blockedReturn({
         result: "missing-prerequisite",
         summary:
-          "Browser check was not run because browser.server.mode must be \"existing\". Agent QA does not start servers in Stage 6.3 Phase 1.",
+          "Browser check was not run because browser.server.mode must be \"existing\" or \"managed\".",
         policy: {
           rule: "unsupported-server-mode",
-          message: "Only server.mode \"existing\" is supported in Stage 6.3 Phase 1.",
+          message: "Only server.mode \"existing\" and \"managed\" are supported.",
         },
       });
     }
@@ -265,6 +269,40 @@ export const browserMethod = {
       });
     }
 
+    if (serverFailure && typeof serverFailure === "object") {
+      const result =
+        typeof serverFailure.result === "string"
+          ? serverFailure.result
+          : "server-unavailable";
+      const outcome = serverFailure.outcome === "blocked" ? "blocked" : "inconclusive";
+      const baseSummary =
+        typeof serverFailure.summary === "string" && serverFailure.summary.length > 0
+          ? serverFailure.summary
+          : "Browser check was not run because the development server is not available.";
+      const summary = `${baseSummary.replace(/\.\s*$/, "")} for ${requirementId} criterion ${criterionIndex + 1}.`;
+      const policy = {
+        rule: serverFailure.policy?.rule ?? result,
+        message: serverFailure.policy?.message ?? summary,
+      };
+      const data = baseData({
+        result,
+        policy,
+        ...(serverFailure.error ? { error: serverFailure.error } : {}),
+        ...(serverInfo ? { server: serverInfo } : {}),
+        steps: skippedStepsFrom(0, "The development server was not available."),
+      });
+      return {
+        outcome,
+        kind:
+          outcome === "blocked"
+            ? "browser-check-blocked"
+            : "browser-check-inconclusive",
+        summary,
+        data,
+        artifacts: [],
+      };
+    }
+
     const firstGoto = recipeSteps.find((step) => step?.action === "goto");
     const firstResolved =
       baseValidation.valid && firstGoto
@@ -286,6 +324,7 @@ export const browserMethod = {
       engine,
       browserName,
       serverMode,
+      managedServer: serverMode === "managed",
       recipe: recipeShape,
       syntheticData: extractSyntheticData(recipeShape),
     };

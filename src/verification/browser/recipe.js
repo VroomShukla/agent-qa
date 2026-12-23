@@ -1,13 +1,15 @@
 import {
   BROWSER_ENGINE,
   BROWSER_NAME,
-  BROWSER_SERVER_MODE,
+  BROWSER_SERVER_MODES,
   isPlainObject,
   MAX_BROWSER_STEPS,
   MAX_BROWSER_TIMEOUT_MS,
   MAX_FILL_VALUE_LENGTH,
   MAX_LOCATOR_TEXT_LENGTH,
+  MAX_SERVER_READINESS_TIMEOUT_MS,
   MIN_BROWSER_TIMEOUT_MS,
+  MIN_SERVER_READINESS_TIMEOUT_MS,
   validateLocalBaseUrl,
   validateLocalPath,
 } from "./policy.js";
@@ -394,12 +396,23 @@ export function validateBrowserPlanSection(section, { hasBrowserChecks = false }
       errors.push("browser.server must be an object.");
     } else {
       for (const key of Object.keys(section.server)) {
-        if (key !== "mode") errors.push(`browser.server property "${key}" is not allowed.`);
+        if (key !== "mode" && key !== "readinessTimeoutMs") {
+          errors.push(`browser.server property "${key}" is not allowed.`);
+        }
       }
-      if (section.server.mode !== BROWSER_SERVER_MODE) {
-        errors.push(
-          `browser.server.mode must be "${BROWSER_SERVER_MODE}". Automatic server startup is not available in Stage 6.3 Phase 1.`,
-        );
+      if (!BROWSER_SERVER_MODES.includes(section.server.mode)) {
+        errors.push('browser.server.mode must be "existing" or "managed".');
+      }
+      if (section.server.readinessTimeoutMs !== undefined) {
+        if (
+          !Number.isInteger(section.server.readinessTimeoutMs) ||
+          section.server.readinessTimeoutMs < MIN_SERVER_READINESS_TIMEOUT_MS ||
+          section.server.readinessTimeoutMs > MAX_SERVER_READINESS_TIMEOUT_MS
+        ) {
+          errors.push(
+            `browser.server.readinessTimeoutMs must be an integer from ${MIN_SERVER_READINESS_TIMEOUT_MS} to ${MAX_SERVER_READINESS_TIMEOUT_MS}.`,
+          );
+        }
       }
     }
   }
