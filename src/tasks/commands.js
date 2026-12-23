@@ -271,11 +271,15 @@ async function runAddCommand({ args, cwd, output, input }) {
   const { config, code } = await loadConfig(cwd, output);
   if (code !== 0) return code;
 
+  const configuredId =
+    typeof config.codingAgent?.id === "string" && config.codingAgent.id.trim()
+      ? config.codingAgent.id
+      : null;
   const configuredName =
     typeof config.codingAgent?.name === "string" && config.codingAgent.name.trim()
       ? config.codingAgent.name
       : null;
-  const selectedName = agentArg || configuredName || "manual";
+  const selectedName = agentArg || configuredId || configuredName || "manual";
   const integration = findIntegration(selectedName);
   const agent = integration?.id ?? selectedName;
   const agentName = integration?.name ?? selectedName;

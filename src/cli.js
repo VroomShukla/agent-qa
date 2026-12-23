@@ -1,11 +1,13 @@
 import { readFileSync } from "node:fs";
 import { initializeProject } from "./init.js";
 import {
+  runDoctorCommand,
   runInstallCommand,
   runListCommand,
   runRemoveCommand,
   runStatusCommand,
 } from "./integrations/commands.js";
+import { runSetupCommand } from "./integrations/setup.js";
 import { runTasksCommand } from "./tasks/commands.js";
 import { runRequirementsCommand } from "./requirements/commands.js";
 import { runVerifyCommand } from "./verification/commands.js";
@@ -17,8 +19,12 @@ export const helpText = `Usage: agent-qa [options]
 
 Commands:
   init                       Set up Agent QA in the current project
+  setup [options]            Initialize, install hooks, and configure local prompt capture
   integrations list          List supported coding agent integrations
-  integrations status [agent] Check integration installation status
+  integrations status [agent] [--json]
+                             Check integration installation status
+  integrations doctor [agent] [--json]
+                             Check integration health and report problems
   integrations install [agent] Install the integration for a coding agent
   integrations remove [agent]  Remove the integration for a coding agent
   tasks enable               Enable original prompt capture
@@ -88,9 +94,14 @@ export const integrationsHelpText = `Usage: agent-qa integrations <command>
 
 Commands:
   list                List available coding agent integrations
-  status [agent]      Check installation status for the selected agent
+  status [agent] [--json]
+                      Check installation status for the selected agent
+  doctor [agent] [--json]
+                      Check integration health and report problems
   install [agent]     Install the integration for a coding agent
   remove [agent]      Remove the integration for a coding agent
+
+Use 'agent-qa setup [options]' to initialize and install in one step.
 `;
 
 export async function run(args, io = process, cwd = process.cwd()) {
@@ -114,6 +125,15 @@ export async function run(args, io = process, cwd = process.cwd()) {
     }
   }
 
+  if (args[0] === "setup") {
+    try {
+      return await runSetupCommand({ args: args.slice(1), cwd, output: io.stdout });
+    } catch (error) {
+      io.stderr.write(`Setup failed: ${error.message}\n`);
+      return 1;
+    }
+  }
+
   if (args[0] === "integrations") {
     const rest = args.slice(1);
     try {
@@ -122,6 +142,9 @@ export async function run(args, io = process, cwd = process.cwd()) {
       }
       if (rest[0] === "status") {
         return await runStatusCommand({ args: rest.slice(1), cwd, output: io.stdout });
+      }
+      if (rest[0] === "doctor") {
+        return await runDoctorCommand({ args: rest.slice(1), cwd, output: io.stdout });
       }
       if (rest[0] === "install") {
         return await runInstallCommand({ args: rest.slice(1), cwd, output: io.stdout });

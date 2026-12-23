@@ -1,24 +1,83 @@
 #!/usr/bin/env node
-// Hook script installed by the Agent QA Gemini CLI integration.
-// It captures prompts when enabled and writes minimal turn and session events.
+// Hook script installed by Agent QA.
+// This file is a shared runtime template. Each adapter injects its agent mapping.
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const AGENT_ID = "gemini-cli";
-const AGENT_NAME = "Gemini CLI";
-const PROMPT_EVENTS = new Set(["BeforeAgent"]);
+const AGENT_CONFIG = /* __AGENT_QA_AGENT_CONFIG__ */ null;
+const AGENT_QA_RUNTIME_VERSION = /* __AGENT_QA_RUNTIME_VERSION__ */ 0;
+let currentHookEvent = null;
 
 function projectDirectory() {
   return resolve(dirname(dirname(dirname(fileURLToPath(import.meta.url)))));
 }
 
+function firstString(input, fields) {
+  if (!Array.isArray(fields)) return null;
+  for (const field of fields) {
+    const value = input?.[field];
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return null;
+}
+
+function firstStringOrArray(input, fields) {
+  if (!Array.isArray(fields)) return null;
+  for (const field of fields) {
+    const value = input?.[field];
+    if (typeof value === "string" && value.trim()) return value;
+    if (Array.isArray(value)) {
+      const found = value.find((item) => typeof item === "string" && item.trim());
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function eventCwd(input, projectRoot) {
+  if (AGENT_CONFIG.envProjectDir) {
+    const value = process.env[AGENT_CONFIG.envProjectDir];
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return (
+    firstString(input, AGENT_CONFIG.cwdFields) ||
+    firstStringOrArray(input, AGENT_CONFIG.workspaceRootFields) ||
+    projectRoot
+  );
+}
+
 function eventType(hookEventName) {
-  if (hookEventName === "AfterAgent") return "agent.turn-end";
-  if (hookEventName === "SessionEnd") return "session.end";
-  return `gemini.${String(hookEventName ?? "event").toLowerCase()}`;
+  if (hookEventName === AGENT_CONFIG.turnEndEvent) return "agent.turn-end";
+  if (AGENT_CONFIG.sessionEndEvent && hookEventName === AGENT_CONFIG.sessionEndEvent) {
+    return "session.end";
+  }
+  return `${AGENT_CONFIG.eventPrefix}.${String(hookEventName ?? "event").toLowerCase()}`;
+}
+
+function writeOutput(hookEvent) {
+  if (AGENT_CONFIG.output === "cursor") {
+    if (hookEvent === AGENT_CONFIG.promptEvent) process.stdout.write('{"continue":true}\n');
+    else process.stdout.write("{}\n");
+  } else if (AGENT_CONFIG.output === "antigravity") {
+    if (hookEvent === AGENT_CONFIG.turnEndEvent) process.stdout.write('{"decision":"allow"}\n');
+    else process.stdout.write("{}\n");
+  } else if (AGENT_CONFIG.output === "gemini") {
+    process.stdout.write("{}\n");
+  }
+}
+
+function writeFailureOutput() {
+  if (AGENT_CONFIG.output === "cursor") {
+    process.stdout.write('{"continue":true}\n');
+  } else if (AGENT_CONFIG.output === "antigravity") {
+    if (currentHookEvent === AGENT_CONFIG.turnEndEvent) process.stdout.write('{"decision":"allow"}\n');
+    else process.stdout.write("{}\n");
+  } else if (AGENT_CONFIG.output === "gemini") {
+    process.stdout.write("{}\n");
+  }
 }
 
 function sleep(ms) {
@@ -91,7 +150,7 @@ function findTask(tasks, sessionId) {
   if (!sessionId) return null;
   return (
     tasks
-      .filter((task) => task.agent === AGENT_ID && task.sessionId === sessionId)
+      .filter((task) => task.agent === AGENT_CONFIG.id && task.sessionId === sessionId)
       .sort((left, right) => String(left.createdAt ?? "").localeCompare(String(right.createdAt ?? "")))[0] ?? null
   );
 }
@@ -99,7 +158,11 @@ function findTask(tasks, sessionId) {
 async function capturePrompt({ projectRoot, config, sessionId, prompt, promptId = null, turnId = null, timestamp }) {
   if (config?.promptCapture?.enabled !== true) return;
   if (!sessionId || typeof prompt !== "string" || !prompt.trim()) return;
-  const dedupeKey = promptId ? `prompt:${sessionId}:${promptId}` : turnId ? `turn:${sessionId}:${turnId}` : null;
+  const dedupeKey = promptId
+    ? `prompt:${sessionId}:${promptId}`
+    : turnId
+      ? `turn:${sessionId}:${turnId}`
+      : null;
 
   await withTaskLock(projectRoot, async () => {
     const task = findTask(await loadTasks(projectRoot), sessionId);
@@ -108,7 +171,9 @@ async function capturePrompt({ projectRoot, config, sessionId, prompt, promptId 
       const dedupeKeys = Array.isArray(task.dedupeKeys) ? task.dedupeKeys : [];
       if (dedupeKey && dedupeKeys.includes(dedupeKey)) return;
       const lastPrompt = followUps.at(-1) ?? task.originalPrompt;
-      if (!dedupeKey && task.status === "active" && lastPrompt?.text === prompt) return;
+      // Agents without prompt or turn IDs can repeat the same last input.
+      // Suppress that repeat until the session ends.
+      if (!dedupeKey && lastPrompt?.text === prompt && task.status !== "session-ended") return;
 
       task.followUps = [
         ...followUps,
@@ -136,8 +201,8 @@ async function capturePrompt({ projectRoot, config, sessionId, prompt, promptId 
       schemaVersion: 1,
       id: `task-${randomUUID()}`,
       project: { name: projectName, directory: resolve(projectRoot) },
-      agent: AGENT_ID,
-      agentName: AGENT_NAME,
+      agent: AGENT_CONFIG.id,
+      agentName: AGENT_CONFIG.name,
       sessionId,
       status: "active",
       source: "automatic",
@@ -189,29 +254,47 @@ async function main() {
   }
 
   const projectRoot = projectDirectory();
-  const hookEvent = typeof input.hook_event_name === "string" ? input.hook_event_name : null;
+  const hookEvent = firstString(input, AGENT_CONFIG.eventNameFields);
+  currentHookEvent = hookEvent;
+  const sessionId = firstString(input, AGENT_CONFIG.sessionIdFields);
   const timestamp = new Date().toISOString();
 
-  if (hookEvent && PROMPT_EVENTS.has(hookEvent)) {
+  if (hookEvent && hookEvent === AGENT_CONFIG.promptEvent) {
     try {
       await capturePrompt({
         projectRoot,
         config: await readProjectConfig(projectRoot),
-        sessionId: typeof input.session_id === "string" ? input.session_id : null,
-        prompt: typeof input.prompt === "string" ? input.prompt : null,
+        sessionId,
+        prompt: firstString(input, AGENT_CONFIG.promptFields),
+        promptId: firstString(input, AGENT_CONFIG.promptIdFields),
+        turnId: firstString(input, AGENT_CONFIG.turnIdFields),
         timestamp,
       });
     } catch {}
-    process.stdout.write("{}\n");
+    writeOutput(hookEvent);
+    return;
+  }
+
+  if (!hookEvent) {
+    writeOutput(hookEvent);
+    return;
+  }
+
+  if (
+    AGENT_CONFIG.turnEndRequiresFullyIdle &&
+    hookEvent === AGENT_CONFIG.turnEndEvent &&
+    input.fullyIdle !== true
+  ) {
+    writeOutput(hookEvent);
     return;
   }
 
   const event = {
     schemaVersion: 1,
     type: eventType(hookEvent),
-    agent: AGENT_ID,
-    sessionId: typeof input.session_id === "string" ? input.session_id : null,
-    cwd: typeof input.cwd === "string" ? input.cwd : projectRoot,
+    agent: AGENT_CONFIG.id,
+    sessionId,
+    cwd: eventCwd(input, projectRoot),
     timestamp,
     details: { hookEvent },
   };
@@ -225,11 +308,11 @@ async function main() {
   const stamp = event.timestamp.replace(/[:.]/g, "-");
   const name = `${stamp}-${safeSession}-${safeType}-${randomUUID().slice(0, 8)}.json`;
   await writeFile(join(eventsDir, name), `${JSON.stringify(event, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
-  process.stdout.write("{}\n");
+  writeOutput(hookEvent);
+  void AGENT_QA_RUNTIME_VERSION;
 }
 
 main().catch(() => {
-  // Never block Gemini CLI if the hook fails. Only JSON may go to stdout.
-  process.stdout.write("{}\n");
+  writeFailureOutput();
   process.exitCode = 0;
 });

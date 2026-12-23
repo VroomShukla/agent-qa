@@ -40,5 +40,10 @@ export async function resolveProjectIntegration(cwd = process.cwd()) {
   if (!config) return { config: null, agentName: null, integration: null };
 
   const agentName = typeof config.codingAgent?.name === "string" ? config.codingAgent.name : null;
-  return { config, agentName, integration: findIntegration(agentName) };
+  const agentId = typeof config.codingAgent?.id === "string" ? config.codingAgent.id : null;
+  return {
+    config,
+    agentName,
+    integration: (agentId ? findIntegration(agentId) : null) ?? findIntegration(agentName),
+  };
 }

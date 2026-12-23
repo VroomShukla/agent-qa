@@ -1,18 +1,49 @@
-import { spawnSync } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createAdapter } from "../adapter.js";
 import { createEvent, storeEvent } from "../events.js";
+import {
+  HOOK_RUNTIME_VERSION,
+  isRenderedHookScriptCurrent,
+  renderAgentHookScript,
+  runHookSelfTest,
+} from "../hook-runtime.js";
 
 const HOOK_KEY = "agent-qa";
 const HOOK_SCRIPT_NAME = "agent-qa-antigravity.mjs";
+const HOOK_SCRIPT_RELATIVE_PATH = `.agents/hooks/${HOOK_SCRIPT_NAME}`;
 const HOOK_EVENTS = ["PreInvocation", "Stop"];
 const HOOK_COMMAND = `node .agents/hooks/${HOOK_SCRIPT_NAME}`;
 const HOOK_TIMEOUT_SECONDS = 10;
 const ACTIVATION = "automatic after workspace trust";
 const TRUST_NOTE =
   "Antigravity blocks workspace hooks in Restricted Mode until you trust every folder in the project.";
+const HOOK_SPEC = Object.freeze({
+  id: "google-antigravity",
+  name: "Google Antigravity",
+  eventPrefix: "antigravity",
+  promptEvent: "PreInvocation",
+  turnEndEvent: "Stop",
+  sessionEndEvent: null,
+  eventNameFields: ["hookEventName", "hook_event_name"],
+  sessionIdFields: ["conversationId", "conversation_id"],
+  promptFields: ["lastUserInput", "last_user_input"],
+  promptIdFields: [],
+  turnIdFields: [],
+  cwdFields: ["cwd"],
+  workspaceRootFields: ["workspacePaths"],
+  envProjectDir: null,
+  output: "antigravity",
+  turnEndRequiresFullyIdle: true,
+});
+const CAPABILITIES = Object.freeze({
+  promptCapture: true,
+  turnEnd: true,
+  sessionEnd: false,
+  promptId: false,
+  turnId: false,
+  captureTiming: "model-invocation",
+});
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -88,9 +119,9 @@ async function install({ cwd }) {
     entry[eventName] = [...existing, newHandler()];
   }
 
-  const template = await readFile(new URL("./google-antigravity-hook.mjs", import.meta.url), "utf8");
+  const script = await renderAgentHookScript(HOOK_SPEC);
   await mkdir(dirname(scriptPath), { recursive: true });
-  await writeFile(scriptPath, template, "utf8");
+  await writeFile(scriptPath, script, "utf8");
   await mkdir(dirname(hooksPath), { recursive: true });
   await writeFile(hooksPath, `${JSON.stringify({ ...settings, [HOOK_KEY]: entry }, null, 2)}\n`, "utf8");
 
@@ -127,53 +158,31 @@ async function remove({ cwd }) {
   return { removed: true, hooksPath, scriptPath };
 }
 
-async function selfTest(scriptPath) {
-  const tempDir = await mkdtemp(join(os.tmpdir(), "agent-qa-antigravity-hook-"));
-  try {
-    const tempHookDir = join(tempDir, ".agents", "hooks");
-    await mkdir(tempHookDir, { recursive: true });
-    const tempScript = join(tempHookDir, HOOK_SCRIPT_NAME);
-    await writeFile(tempScript, await readFile(scriptPath, "utf8"), "utf8");
-
-    const result = spawnSync(process.execPath, [tempScript], {
+async function selfTest(scriptPath, scriptText = null) {
+  return runHookSelfTest({
+    scriptPath,
+    scriptText,
+    relativeScriptPath: HOOK_SCRIPT_RELATIVE_PATH,
+    agentId: "google-antigravity",
+    expectedType: "agent.turn-end",
+    payload: (tempDir) => ({
+      hookEventName: "Stop",
+      conversationId: "agent-qa-status",
       cwd: tempDir,
-      encoding: "utf8",
-      input: JSON.stringify({
-        hookEventName: "Stop",
-        conversationId: "agent-qa-status",
-        cwd: tempDir,
-        workspacePaths: [tempDir],
-        fullyIdle: true,
-        terminationReason: "NO_TOOL_CALL",
-      }),
-      timeout: 10000,
-    });
-    if (result.status !== 0) return false;
-
-    const eventsDir = join(tempDir, ".agent-qa", "events");
-    let files;
-    try {
-      files = await readdir(eventsDir);
-    } catch {
-      return false;
-    }
-    if (files.length !== 1) return false;
-
-    const event = JSON.parse(await readFile(join(eventsDir, files[0]), "utf8"));
-    return event.agent === "google-antigravity" && event.type === "agent.turn-end";
-  } catch {
-    return false;
-  } finally {
-    await rm(tempDir, { recursive: true, force: true });
-  }
+      workspacePaths: [tempDir],
+      fullyIdle: true,
+      terminationReason: "NO_TOOL_CALL",
+    }),
+  });
 }
 
 async function status({ cwd }) {
   const hooksPath = hooksPathFor(cwd);
   const scriptPath = scriptPathFor(cwd);
   let scriptExists = true;
+  let scriptText = null;
   try {
-    await access(scriptPath);
+    scriptText = await readFile(scriptPath, "utf8");
   } catch {
     scriptExists = false;
   }
@@ -197,16 +206,20 @@ async function status({ cwd }) {
   const configuredEvents = HOOK_EVENTS.filter((eventName) => hasAgentQaHandler(settings, eventName));
   const configured = configuredEvents.length === HOOK_EVENTS.length;
   const installed = configured && scriptExists;
-  const working = installed ? await selfTest(scriptPath) : false;
+  const current = installed ? await isRenderedHookScriptCurrent(scriptText, HOOK_SPEC) : false;
+  const working = installed ? await selfTest(scriptPath, scriptText) : false;
 
   let state = "not-installed";
   let message = "Google Antigravity integration is not installed. Run 'agent-qa integrations install' to install it.";
-  if (installed && working) {
+  if (installed && working && current) {
     state = "installed";
     message = `Antigravity hooks are registered and the hook script works. ${TRUST_NOTE}`;
-  } else if (installed) {
+  } else if (installed && !working) {
     state = "not-working";
     message = "Antigravity hooks are registered but the hook script self-test failed. Run 'agent-qa integrations install' to repair it.";
+  } else if (installed && !current) {
+    state = "outdated";
+    message = "Antigravity hooks are registered but the hook script is older than the bundled Agent QA runtime. Run 'agent-qa integrations install' to update it.";
   } else if (configuredEvents.length > 0 || scriptExists) {
     state = "partial";
     message = "The Google Antigravity integration is incomplete. Run 'agent-qa integrations install' to repair it.";
@@ -218,12 +231,16 @@ async function status({ cwd }) {
     implemented: true,
     installed,
     working,
+    current,
+    templateVersion: HOOK_RUNTIME_VERSION,
+    scriptExists,
     activation: ACTIVATION,
     state,
     message,
     hooksPath,
     scriptPath,
     events: HOOK_EVENTS,
+    capabilities: CAPABILITIES,
   };
 }
 
@@ -239,6 +256,9 @@ export const googleAntigravityAdapter = createAdapter({
   aliases: ["antigravity", "googleantigravity"],
   description: "Connects Google Antigravity through project-level PreInvocation and Stop hooks.",
   implemented: true,
+  capabilities: CAPABILITIES,
+  activation: ACTIVATION,
+  trustNote: TRUST_NOTE,
   status,
   install,
   remove,

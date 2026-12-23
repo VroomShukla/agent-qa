@@ -2,8 +2,18 @@ import { access, mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { emitKeypressEvents } from "node:readline";
 import { createInterface } from "node:readline/promises";
+import { findIntegration } from "./integrations/index.js";
 
 const directories = ["tasks", "requirements", "verification-runs", "evidence", "reports"];
+
+export async function ensureProjectDirectories(cwd) {
+  const agentQaDir = join(resolve(cwd), ".agent-qa");
+  await mkdir(agentQaDir, { recursive: true });
+  for (const directory of directories) {
+    await mkdir(join(agentQaDir, directory), { recursive: true });
+  }
+  return agentQaDir;
+}
 
 async function exists(path) {
   try {
@@ -55,7 +65,7 @@ export function serverCommandsFromScripts(scripts, packageManager) {
     .map((script) => commandByManager[manager](script));
 }
 
-async function detectProject(cwd) {
+export async function detectProject(cwd) {
   const packageJson = await readJson(join(cwd, "package.json"));
   const manifests = [];
   const languageByFile = new Map([
@@ -112,12 +122,13 @@ async function detectProject(cwd) {
 
 async function detectCodingAgents(cwd) {
   const markers = [
-    ["OpenAI Codex", ["AGENTS.md", ".codex"]],
-    ["Claude Code", ["CLAUDE.md", ".claude"]],
-    ["Cursor", [".cursorrules", ".cursor"]],
+    ["Claude Code", [".claude", "CLAUDE.md"]],
+    ["OpenAI Codex", [".codex"]],
+    ["Cursor", [".cursor", ".cursorrules"]],
+    ["Gemini CLI", [".gemini", "GEMINI.md"]],
+    ["Google Antigravity", [".agents"]],
     ["GitHub Copilot", [".github/copilot-instructions.md"]],
     ["Windsurf", [".windsurfrules", ".windsurf"]],
-    ["Gemini CLI", ["GEMINI.md"]],
   ];
   const detected = [];
 
@@ -235,7 +246,7 @@ export async function initializeProject({ cwd = process.cwd(), input = process.s
   };
   const agentOptions = ["Claude Code", "OpenAI Codex", "Cursor", "Gemini CLI", "Google Antigravity", "Other"]
     .map((name) => ({ label: name, name, kind: name === "Other" ? "other" : "agent" }));
-  const detectedAgent = agents.find((agent) => agentOptions.some((option) => option.name === agent));
+  const detectedAgent = agentOptions.find((option) => agents.includes(option.name))?.name;
   const customDetectedAgent = agents.find((agent) => !agentOptions.some((option) => option.name === agent));
   const defaultAgentIndex = Math.max(0, agentOptions.findIndex((option) => option.name === (detectedAgent ?? "Other")));
   const agentChoice = await selectOption({
@@ -263,8 +274,10 @@ export async function initializeProject({ cwd = process.cwd(), input = process.s
   const agentName = agentChoice.kind === "other"
     ? await prompt(`Enter your coding agent name [${customDetectedAgent ?? "Other"}]: `, customDetectedAgent ?? "Other")
     : agentChoice.name;
+  const matchedIntegration = findIntegration(agentName);
   const codingAgent = {
     name: agentName,
+    ...(matchedIntegration ? { id: matchedIntegration.id } : {}),
     source: agents.includes(agentName) ? "detected" : "user",
   };
   const serverCommand = serverChoice.kind === "other"

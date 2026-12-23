@@ -23,6 +23,14 @@ npm exec -- agent-qa init
 
 The initializer detects the project name, package setup, coding agent markers, and common development scripts. In an interactive terminal, use the arrow keys and Enter to choose an agent and server command. Detected choices start selected; choose “Other” to enter a custom value. The wizard saves selections in `.agent-qa/config.json` and creates `tasks/`, `requirements/`, `verification-runs/`, `evidence/`, and `reports/`. Running `init` again keeps the saved configuration and restores any missing folders.
 
+For a one-step setup, run:
+
+```sh
+agent-qa setup --agent "Claude Code" --enable-prompt-capture
+```
+
+`setup` initializes an uninitialized project when `--agent` is given, saves the agent ID, installs hooks, and runs the hook self-test. Prompt capture remains off unless you pass `--enable-prompt-capture`. Omit that flag to keep capture disabled.
+
 The CLI can also be invoked through the npm script:
 
 ```sh
@@ -49,9 +57,11 @@ The project uses native JavaScript modules and Node's built-in test runner, so t
 - `agent-qa --help` prints command usage.
 - `agent-qa --version` prints the package version.
 - `agent-qa init` initializes the current project.
+- `agent-qa setup [options]` initializes, saves the agent, installs hooks, and runs the hook self-test. Use `--agent <name>`, `--server-command <command>`, `--enable-prompt-capture`, and `--json` as needed.
 - `agent-qa integrations list` lists supported coding agent integrations.
-- `agent-qa integrations status [agent]` checks the status recorded for the selected agent.
-- `agent-qa integrations install [agent]` installs the integration for the selected agent.
+- `agent-qa integrations status [agent] [--json]` checks integration installation and hook runtime status for the selected agent.
+- `agent-qa integrations doctor [agent] [--json]` checks integration health, activation notes, prompt capture, and hook status. It exits nonzero on errors.
+- `agent-qa integrations install [agent]` installs or repairs the integration for the selected agent.
 - `agent-qa integrations remove [agent]` removes the integration for the selected agent.
 - `agent-qa tasks enable` enables original prompt capture.
 - `agent-qa tasks disable` disables original prompt capture.
@@ -83,7 +93,7 @@ The project uses native JavaScript modules and Node's built-in test runner, so t
 
 ## Original task capture
 
-Agent QA can save the developer's original requests locally so later stages can check the result against the request. Prompt capture is disabled by default. Run `agent-qa tasks enable` to turn it on and `agent-qa tasks disable` to turn it off. Existing tasks are kept when capture is disabled. Existing `.agent-qa/config.json` files without the `promptCapture` field keep working and are treated as disabled.
+Agent QA can save the developer's original requests locally so later stages can check the result against the request. Prompt capture is disabled by default and is always opt-in. Run `agent-qa tasks enable`, `agent-qa setup --enable-prompt-capture`, or `agent-qa integrations install` with capture already enabled to opt in. Run `agent-qa tasks disable` to turn it off. Existing tasks are kept when capture is disabled. Existing `.agent-qa/config.json` files without the `promptCapture` field keep working and are treated as disabled.
 
 ### What is stored
 
@@ -156,8 +166,10 @@ agent-qa tasks show <id>
 | Claude Code | `UserPromptSubmit` | `prompt_id` | Captures `prompt`. |
 | OpenAI Codex | `UserPromptSubmit` | `turn_id` | Captures `prompt`. Project hooks need trust. |
 | Cursor | `beforeSubmitPrompt` | `generation_id` | Captures `prompt`. Workspace trust is required. |
-| Gemini CLI | `BeforeAgent` | none | Captures `prompt`. Repeated events are deduplicated by session and last prompt while the task is active. |
-| Google Antigravity | `PreInvocation` (`lastUserInput`) | none | Antigravity native hooks have no prompt-submit event. Capture runs before each model call and uses the documented `lastUserInput` field. Repeated calls in the same turn are deduplicated. |
+| Gemini CLI | `BeforeAgent` | none | Captures `prompt`. Repeated events are deduplicated by session and last prompt while the task is not session-ended. |
+| Google Antigravity | `PreInvocation` (`lastUserInput`) | none | Antigravity native hooks have no prompt-submit event. Capture runs before each model call and uses the documented `lastUserInput` field. Repeated calls are deduplicated by session and last prompt while the task is not session-ended. `Stop` records `agent.turn-end` only when the payload has `fullyIdle: true`. There is no session-end hook. |
+
+Agents without prompt or turn IDs (Gemini CLI and Antigravity) cannot distinguish a repeated identical prompt from a duplicate hook event. Agent QA suppresses the same last prompt while the task is not session-ended. After the session ends, the same prompt text can be recorded again. Use a distinct prompt when you need a new follow-up in a new session.
 
 Antigravity limitation: prompt capture happens when the model is invoked, not when the user presses send. If a prompt is submitted and no model call happens, Agent QA does not capture it automatically. Use the manual fallback:
 
@@ -172,7 +184,7 @@ Omit the prompt argument to read the prompt from standard input. Use `--agent <n
 ### Testing prompt capture
 
 1. Run `npm run build` and `npm test`.
-2. In a test project, run `agent-qa init`, `agent-qa integrations install`, and `agent-qa tasks enable`.
+2. In a test project, run `agent-qa setup --agent <name> --enable-prompt-capture` (or run `agent-qa init`, `agent-qa integrations install`, and `agent-qa tasks enable`).
 3. Start the coding agent from the project root and submit a prompt. Trust project hooks when the agent asks.
 4. Run `agent-qa tasks status` and `agent-qa tasks list` to see the task.
 5. Run `agent-qa tasks show <id>` to see the original prompt and follow-ups.
@@ -603,17 +615,29 @@ The JSON and Markdown reports include a `## Project test evidence` section with 
 
 ## Integrations
 
-Agent QA has one adapter for each supported coding agent: Claude Code, OpenAI Codex, Cursor, Gemini CLI, and Google Antigravity. `agent-qa init` saves the selected coding agent in `.agent-qa/config.json`. The CLI uses that saved agent when `[agent]` is omitted. Custom or unknown agents are accepted; the CLI reports that no dedicated integration exists.
+Agent QA has one adapter for each supported coding agent: Claude Code, OpenAI Codex, Cursor, Gemini CLI, and Google Antigravity. `agent-qa init` and `agent-qa setup` save the selected coding agent name and ID in `.agent-qa/config.json`. The CLI uses that saved agent when `[agent]` is omitted. Custom or unknown agents are accepted; the CLI reports that no dedicated integration exists.
+
+All five integrations use one shared standalone hook runtime rendered with an agent-specific configuration block. Each adapter keeps its documented hook event names, script path, and payload fields. Hook scripts resolve their project storage root from the installed script location, not from payload `cwd` or workspace paths, so a hook cannot redirect task or event writes to another folder. `agent-qa integrations status [agent] [--json]` reports installation and hook runtime state; `agent-qa integrations doctor [agent] [--json]` checks health and prints activation and trust notes. `agent-qa setup` or `agent-qa integrations install` repairs outdated hook scripts while preserving existing settings, hooks, tasks, and events.
+
+### Setup and migration
+
+```sh
+agent-qa setup --agent "Claude Code" --enable-prompt-capture
+agent-qa integrations doctor --json
+agent-qa integrations status --json
+```
+
+Existing `.agent-qa/config.json` files without `codingAgent.id` are resolved by agent name or alias, and `setup` adds the ID. Existing installations with older generated hook scripts are reported as `outdated`; `agent-qa setup` or `agent-qa integrations install` replaces only the Agent QA hook script and keeps custom settings, custom hooks, tasks, events, requirement sets, and verification runs. Existing task and event record formats are unchanged.
 
 ### Claude Code
 
-`agent-qa integrations install` adds project-level `UserPromptSubmit`, `Stop`, and `SessionEnd` hooks to `.claude/settings.json` and installs `.claude/hooks/agent-qa-claude-code.mjs`. Existing settings and hooks are preserved. When prompt capture is enabled, `UserPromptSubmit` saves the prompt to a task. `Stop` is recorded as `agent.turn-end` and `SessionEnd` as `session.end`; these events are linked to the matching task. A `Stop` event does not mean an entire development task is finished. The hooks do not store assistant responses or transcripts.
+`agent-qa setup` or `agent-qa integrations install` adds project-level `UserPromptSubmit`, `Stop`, and `SessionEnd` hooks to `.claude/settings.json` and installs `.claude/hooks/agent-qa-claude-code.mjs`. Existing settings and hooks are preserved. When prompt capture is enabled, `UserPromptSubmit` saves the prompt to a task. `Stop` is recorded as `agent.turn-end` and `SessionEnd` as `session.end`; these events are linked to the matching task. A `Stop` event does not mean an entire development task is finished. The hooks do not store assistant responses or transcripts.
 
 Run `agent-qa integrations status` to check the installation. Run `agent-qa integrations remove` to remove the Agent QA hooks and script.
 
 ### OpenAI Codex
 
-`agent-qa integrations install` adds project-level `UserPromptSubmit`, `Stop`, and `SessionEnd` hooks to `.codex/hooks.json` and installs `.codex/hooks/agent-qa-codex.mjs`. Existing hooks and settings are preserved. When prompt capture is enabled, `UserPromptSubmit` saves the prompt to a task. `Stop` is recorded as `agent.turn-end` and `SessionEnd` as `session.end`; these events are linked to the matching task. A `Stop` event does not mean an entire development task is finished. The hooks do not store assistant responses or transcripts.
+`agent-qa setup` or `agent-qa integrations install` adds project-level `UserPromptSubmit`, `Stop`, and `SessionEnd` hooks to `.codex/hooks.json` and installs `.codex/hooks/agent-qa-codex.mjs`. Existing hooks and settings are preserved. When prompt capture is enabled, `UserPromptSubmit` saves the prompt to a task. `Stop` is recorded as `agent.turn-end` and `SessionEnd` as `session.end`; these events are linked to the matching task. A `Stop` event does not mean an entire development task is finished. The hooks do not store assistant responses or transcripts.
 
 This integration is automatic after trust. Codex loads project hooks only when the project is trusted. Open `/hooks` in Codex and trust the Agent QA hooks. Codex must run from the project root so the relative hook command is found.
 
@@ -621,7 +645,7 @@ Run `agent-qa integrations status` to check the installation and working state. 
 
 ### Cursor
 
-`agent-qa integrations install` adds project-level `beforeSubmitPrompt`, `stop`, and `sessionEnd` hooks to `.cursor/hooks.json` and installs `.cursor/hooks/agent-qa-cursor.mjs`. Existing hooks and settings are preserved. When prompt capture is enabled, `beforeSubmitPrompt` saves the prompt to a task. `stop` is recorded as `agent.turn-end` and `sessionEnd` as `session.end`; these events are linked to the matching task. A `stop` event does not mean an entire development task is finished. The hooks do not store assistant responses or transcripts.
+`agent-qa setup` or `agent-qa integrations install` adds project-level `beforeSubmitPrompt`, `stop`, and `sessionEnd` hooks to `.cursor/hooks.json` and installs `.cursor/hooks/agent-qa-cursor.mjs`. Existing hooks and settings are preserved. When prompt capture is enabled, `beforeSubmitPrompt` saves the prompt to a task. `stop` is recorded as `agent.turn-end` and `sessionEnd` as `session.end`; these events are linked to the matching task. A `stop` event does not mean an entire development task is finished. The hooks do not store assistant responses or transcripts.
 
 This integration is automatic after workspace trust. Cursor runs project hooks only in a trusted workspace.
 
@@ -629,7 +653,7 @@ Run `agent-qa integrations status` to check the installation and working state. 
 
 ### Gemini CLI
 
-`agent-qa integrations install` adds project-level `BeforeAgent`, `AfterAgent`, and `SessionEnd` hooks to `.gemini/settings.json` and installs `.gemini/hooks/agent-qa-gemini-cli.mjs`. Existing settings and hooks are preserved. When prompt capture is enabled, `BeforeAgent` saves the prompt to a task. `AfterAgent` is recorded as `agent.turn-end` and `SessionEnd` as `session.end`; these events are linked to the matching task. An `AfterAgent` event does not mean an entire development task is finished. The hooks do not store assistant responses or transcripts. They write only JSON to stdout.
+`agent-qa setup` or `agent-qa integrations install` adds project-level `BeforeAgent`, `AfterAgent`, and `SessionEnd` hooks to `.gemini/settings.json` and installs `.gemini/hooks/agent-qa-gemini-cli.mjs`. Existing settings and hooks are preserved. When prompt capture is enabled, `BeforeAgent` saves the prompt to a task. `AfterAgent` is recorded as `agent.turn-end` and `SessionEnd` as `session.end`; these events are linked to the matching task. An `AfterAgent` event does not mean an entire development task is finished. The hooks do not store assistant responses or transcripts. They write only JSON to stdout.
 
 This integration is automatic after the first-run hook warning. Gemini CLI warns when it sees a new project hook and records its trust after review.
 
@@ -637,7 +661,7 @@ Run `agent-qa integrations status` to check the installation and working state. 
 
 ### Google Antigravity
 
-`agent-qa integrations install` adds a workspace-level `PreInvocation` and `Stop` hook under the `agent-qa` key in `.agents/hooks.json` and installs `.agents/hooks/agent-qa-antigravity.mjs`. Existing hooks are preserved. Antigravity has no native prompt-submit event, so when prompt capture is enabled the `PreInvocation` hook saves the documented `lastUserInput` field to a task. `Stop` is recorded as `agent.turn-end` and links to the matching task. A `Stop` event does not mean an entire development task is finished. The hooks do not store assistant responses or transcripts.
+`agent-qa setup` or `agent-qa integrations install` adds a workspace-level `PreInvocation` and `Stop` hook under the `agent-qa` key in `.agents/hooks.json` and installs `.agents/hooks/agent-qa-antigravity.mjs`. Existing hooks are preserved. Antigravity has no native prompt-submit event, so when prompt capture is enabled the `PreInvocation` hook saves the documented `lastUserInput` field to a task. `Stop` is recorded as `agent.turn-end` and links to the matching task only when the payload reports `fullyIdle: true`. A `Stop` event does not mean an entire development task is finished. The hooks do not store assistant responses or transcripts.
 
 This integration is automatic after workspace trust. Antigravity blocks workspace hooks in Restricted Mode until you trust every folder in the project. Antigravity has no session-end hook event, so only `PreInvocation` and `Stop` are used. If Antigravity does not capture a prompt automatically, use `agent-qa tasks add`.
 
@@ -1155,4 +1179,76 @@ Accepted proposals become ordinary checks in `plan.json`. They use the existing 
 
 `test/authoring.test.js` covers configuration, API key handling, safe context collection, secret redaction, unsafe include paths, size limits and truncation, cloud warnings and `--allow-cloud`, provider schema usage, proposal validation, rejection reasons and redaction, human review, stale proposals, regeneration, browser base URL requirements, provider failures, coverage categories and gaps, report and `verify show` coverage, fresh permissions and evidence, and confirmation that unaccepted or tampered proposals cannot affect verdicts or completion. Mock Ollama and Gemini HTTP servers on localhost provide offline provider responses; the default suite makes no external network calls. Existing real Playwright tests remain skipped when Playwright is not installed.
 
-## Integrations
+## Multi-Agent Integration Parity (Stage 8)
+
+Stage 8 brings Claude Code, OpenAI Codex, Cursor, Gemini CLI, and Google Antigravity to one shared integration model while preserving each agent's real hook events, payload fields, and installation paths.
+
+### Capabilities
+
+| Agent | ID | Prompt source | Prompt ID field | Turn end | Session end | Capture timing | Activation |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Claude Code | `claude-code` | `UserPromptSubmit` (`prompt`) | `prompt_id` | `Stop` | `SessionEnd` | Prompt submit | Project settings and hooks load automatically. |
+| OpenAI Codex | `openai-codex` | `UserPromptSubmit` (`prompt`) | none (`turn_id` used for dedupe) | `Stop` | `SessionEnd` | Prompt submit | Trust project hooks in `/hooks`; run Codex from the project root. |
+| Cursor | `cursor` | `beforeSubmitPrompt` (`prompt`) | `generation_id` | `stop` | `sessionEnd` | Prompt submit | Workspace trust is required. |
+| Gemini CLI | `gemini-cli` | `BeforeAgent` (`prompt`) | none | `AfterAgent` | `SessionEnd` | Prompt submit | Review the first-run project hook warning. |
+| Google Antigravity | `google-antigravity` | `PreInvocation` (`lastUserInput`) | none | `Stop` only when `fullyIdle: true` | none | Model invocation | Workspace trust is required; Restricted Mode blocks workspace hooks. |
+
+Agent QA records only these documented events. It does not add prompt IDs, turn IDs, session IDs, or session-end events when the agent does not supply them. Shared logic handles task creation, follow-ups, dedupe, task status, events, locking, and output formatting; each adapter supplies only its event and payload mapping, output protocol, storage paths, and capability metadata.
+
+### Project-root and task safety
+
+- An installed hook derives its project root from its own script path (three levels below the project root) and writes task and event files only under that root. Payload `cwd`, environment markers, and workspace fields are stored as event context only and cannot redirect writes.
+- Empty, malformed, or unsupported hook payloads write no task or event. Invalid hook events do not block the coding agent.
+- Hook scripts never print prompts to stdout or stderr. Cursor, Antigravity, Gemini CLI, Claude Code, and Codex receive the minimal output each hook protocol expects.
+- Existing task and event schema versions and file locations are unchanged.
+
+### Agent-neutral verification and offline cross-agent tests
+
+The verification engine (`src/verification/`) has no integration imports and does not branch on agent ID. Requirements, plans, verdicts, completion checks, and reports use only the captured task content and project state.
+
+`test/agent-parity.test.js` covers the shared capability model, opt-in setup, status and doctor, migration of legacy configs and hook scripts for all five agents, project-root write safety, malformed payload handling, Antigravity idle and dedupe rules, ID-less dedupe, init detection, and a shared offline end-to-end flow for all five agents. The end-to-end test runs the same prompt, requirements, plan, execution, and completion assertions for every agent with a local mock Ollama server and asserts identical verdicts. The default test suite stays offline.
+
+### Optional real-agent smoke tests
+
+`test/real-agents.test.js` contains one opt-in smoke test for each agent. These tests are skipped by default and make no vendor calls unless enabled. Set `AGENT_QA_REAL_AGENT_SMOKE=1` and the matching command variable to a JSON array that invokes the real agent and includes `{prompt}`. `{cwd}` is also replaced with the temporary project path.
+
+```sh
+export AGENT_QA_REAL_AGENT_SMOKE=1
+export AGENT_QA_REAL_SMOKE_CLAUDE_CODE_COMMAND='["claude", "-p", "{prompt}"]'
+npm test -- test/real-agents.test.js
+```
+
+Command variables:
+
+- Claude Code: `AGENT_QA_REAL_SMOKE_CLAUDE_CODE_COMMAND`
+- OpenAI Codex: `AGENT_QA_REAL_SMOKE_OPENAI_CODEX_COMMAND`
+- Cursor: `AGENT_QA_REAL_SMOKE_CURSOR_COMMAND`
+- Gemini CLI: `AGENT_QA_REAL_SMOKE_GEMINI_CLI_COMMAND`
+- Google Antigravity: `AGENT_QA_REAL_SMOKE_GOOGLE_ANTIGRAVITY_COMMAND`
+
+Agent commands must be installed, authenticated, and allowed to run noninteractively in a temporary project. On Windows, use a direct `.exe` or a command array such as `["cmd", "/c", "claude", "-p", "{prompt}"]` if a `.cmd` shim is needed. The smoke test runs `agent-qa setup --agent <name> --enable-prompt-capture --json`, invokes the configured command with a unique prompt, and checks that a task with the matching agent ID and prompt was captured. Hook trust may require a one-time interactive approval before automated runs work.
+
+Cursor and Antigravity are normally editor-hosted, and Antigravity has no session-end event. If no noninteractive command is available, use this manual smoke checklist:
+
+1. In a disposable project, run `agent-qa setup --agent "<agent name>" --enable-prompt-capture` and trust the project hooks in the agent UI.
+2. Start the agent from the project root and send a unique prompt. End the turn. Send a different follow-up in the same session, then close or end the session if the agent has that event.
+3. Run `agent-qa tasks status` and `agent-qa tasks list`. Check that one task exists with the correct agent ID, original prompt, and follow-up, and no assistant response or transcript.
+4. Run `agent-qa integrations doctor --json` and check the activation notes and hook status.
+5. Generate requirements, approve them, plan, run, and check completion with `agent-qa verify completion <task-id> --json`.
+6. For Antigravity, confirm repeated `PreInvocation` calls in one turn do not create duplicate follow-ups and that `Stop` records `agent.turn-end` only when `fullyIdle` is true.
+
+### Migration and compatibility
+
+- Existing configs without `codingAgent.id` keep working by name or alias. `agent-qa setup` migrates the ID in place.
+- Existing installed hook scripts from earlier versions are reported as `state: "outdated"` and are still self-tested to determine working state. `agent-qa setup` or `agent-qa integrations install` replaces the script with the shared runtime version without changing hook event names or install paths.
+- Existing settings, custom hooks, tasks, events, requirements, and verification runs are preserved.
+- `agent-qa integrations status` keeps its existing human and exit behavior; `--json` adds machine-readable output. `agent-qa integrations doctor` exits nonzero on errors and treats disabled prompt capture as a warning.
+- `src/verification/` remains independent of all agent integrations.
+
+### Stage 8 limitations
+
+- Real-agent validation is not part of the default test suite. Without installed and authenticated vendor agents, the optional smoke tests are skipped; run them or the manual checklist in your environment to validate a real agent.
+- Gemini CLI and Antigravity provide no prompt or turn ID, so identical consecutive prompt text cannot be distinguished from a repeated hook event before session end.
+- Antigravity captures at model invocation and has no session-end event. A submitted prompt that never invokes a model is not captured automatically; `agent-qa tasks add` remains the fallback.
+- Hook scripts write inside the project that contains the installed script. Moving only the `.agent-qa` folder or invoking an installed script from another project does not retarget it.
+- No runtime dependencies were added.

@@ -1,13 +1,44 @@
-import { spawnSync } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createAdapter } from "../adapter.js";
 import { createEvent, storeEvent } from "../events.js";
+import {
+  HOOK_RUNTIME_VERSION,
+  isRenderedHookScriptCurrent,
+  renderAgentHookScript,
+  runHookSelfTest,
+} from "../hook-runtime.js";
 
 const HOOK_SCRIPT_NAME = "agent-qa-claude-code.mjs";
+const HOOK_SCRIPT_RELATIVE_PATH = `.claude/hooks/${HOOK_SCRIPT_NAME}`;
 const HOOK_EVENTS = ["UserPromptSubmit", "Stop", "SessionEnd"];
 const HOOK_COMMAND = `node "\${CLAUDE_PROJECT_DIR}/.claude/hooks/${HOOK_SCRIPT_NAME}"`;
+const HOOK_SPEC = Object.freeze({
+  id: "claude-code",
+  name: "Claude Code",
+  eventPrefix: "claude",
+  promptEvent: "UserPromptSubmit",
+  turnEndEvent: "Stop",
+  sessionEndEvent: "SessionEnd",
+  eventNameFields: ["hook_event_name"],
+  sessionIdFields: ["session_id"],
+  promptFields: ["prompt"],
+  promptIdFields: ["prompt_id"],
+  turnIdFields: [],
+  cwdFields: ["cwd"],
+  workspaceRootFields: [],
+  envProjectDir: "CLAUDE_PROJECT_DIR",
+  output: "none",
+  turnEndRequiresFullyIdle: false,
+});
+const CAPABILITIES = Object.freeze({
+  promptCapture: true,
+  turnEnd: true,
+  sessionEnd: true,
+  promptId: true,
+  turnId: false,
+  captureTiming: "prompt-submit",
+});
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -96,9 +127,9 @@ async function install({ cwd }) {
     hooks[eventName] = [...existing, { hooks: [{ type: "command", command: HOOK_COMMAND }] }];
   }
 
-  const template = await readFile(new URL("./claude-code-hook.mjs", import.meta.url), "utf8");
+  const script = await renderAgentHookScript(HOOK_SPEC);
   await mkdir(dirname(scriptPath), { recursive: true });
-  await writeFile(scriptPath, template, "utf8");
+  await writeFile(scriptPath, script, "utf8");
   await mkdir(dirname(settingsPath), { recursive: true });
   await writeFile(settingsPath, `${JSON.stringify({ ...settings, hooks }, null, 2)}\n`, "utf8");
 
@@ -135,42 +166,29 @@ async function remove({ cwd }) {
   return { removed: true, settingsPath, scriptPath };
 }
 
-async function selfTest(scriptPath) {
-  const tempDir = await mkdtemp(join(os.tmpdir(), "agent-qa-claude-hook-"));
-  try {
-    const result = spawnSync(process.execPath, [scriptPath], {
+async function selfTest(scriptPath, scriptText = null) {
+  return runHookSelfTest({
+    scriptPath,
+    scriptText,
+    relativeScriptPath: HOOK_SCRIPT_RELATIVE_PATH,
+    agentId: "claude-code",
+    expectedType: "session.end",
+    payload: (tempDir) => ({
+      hook_event_name: "SessionEnd",
+      session_id: "agent-qa-status",
       cwd: tempDir,
-      encoding: "utf8",
-      input: JSON.stringify({ hook_event_name: "SessionEnd", session_id: "agent-qa-status", cwd: tempDir }),
-      env: { ...process.env, CLAUDE_PROJECT_DIR: tempDir },
-      timeout: 10000,
-    });
-    if (result.status !== 0) return false;
-
-    const eventsDir = join(tempDir, ".agent-qa", "events");
-    let files;
-    try {
-      files = await readdir(eventsDir);
-    } catch {
-      return false;
-    }
-    if (files.length !== 1) return false;
-
-    const event = JSON.parse(await readFile(join(eventsDir, files[0]), "utf8"));
-    return event.agent === "claude-code" && event.type === "session.end";
-  } catch {
-    return false;
-  } finally {
-    await rm(tempDir, { recursive: true, force: true });
-  }
+    }),
+    env: (tempDir) => ({ CLAUDE_PROJECT_DIR: tempDir }),
+  });
 }
 
 async function status({ cwd }) {
   const settingsPath = settingsPathFor(cwd);
   const scriptPath = scriptPathFor(cwd);
   let scriptExists = true;
+  let scriptText = null;
   try {
-    await access(scriptPath);
+    scriptText = await readFile(scriptPath, "utf8");
   } catch {
     scriptExists = false;
   }
@@ -194,16 +212,20 @@ async function status({ cwd }) {
   const configuredEvents = HOOK_EVENTS.filter((eventName) => hasAgentQaHandler(hooks[eventName]));
   const configured = configuredEvents.length === HOOK_EVENTS.length;
   const installed = configured && scriptExists;
-  const working = installed ? await selfTest(scriptPath) : false;
+  const current = installed ? await isRenderedHookScriptCurrent(scriptText, HOOK_SPEC) : false;
+  const working = installed ? await selfTest(scriptPath, scriptText) : false;
 
   let state = "not-installed";
   let message = "Claude Code integration is not installed. Run 'agent-qa integrations install' to install it.";
-  if (installed && working) {
+  if (installed && working && current) {
     state = "installed";
     message = "Claude Code hooks are registered and the hook script works.";
-  } else if (installed) {
+  } else if (installed && !working) {
     state = "not-working";
     message = "Claude Code hooks are registered but the hook script self-test failed. Run 'agent-qa integrations install' to repair it.";
+  } else if (installed && !current) {
+    state = "outdated";
+    message = "Claude Code hooks are registered but the hook script is older than the bundled Agent QA runtime. Run 'agent-qa integrations install' to update it.";
   } else if (configuredEvents.length > 0 || scriptExists) {
     state = "partial";
     message = "The Claude Code integration is incomplete. Run 'agent-qa integrations install' to repair it.";
@@ -215,11 +237,15 @@ async function status({ cwd }) {
     implemented: true,
     installed,
     working,
+    current,
+    templateVersion: HOOK_RUNTIME_VERSION,
+    scriptExists,
     state,
     message,
     settingsPath,
     scriptPath,
     events: HOOK_EVENTS,
+    capabilities: CAPABILITIES,
   };
 }
 
@@ -235,6 +261,7 @@ export const claudeCodeAdapter = createAdapter({
   aliases: ["claude", "claudecode"],
   description: "Connects Claude Code through project-level UserPromptSubmit, Stop, and SessionEnd hooks.",
   implemented: true,
+  capabilities: CAPABILITIES,
   status,
   install,
   remove,

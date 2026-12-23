@@ -1,16 +1,47 @@
-import { spawnSync } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createAdapter } from "../adapter.js";
 import { createEvent, storeEvent } from "../events.js";
+import {
+  HOOK_RUNTIME_VERSION,
+  isRenderedHookScriptCurrent,
+  renderAgentHookScript,
+  runHookSelfTest,
+} from "../hook-runtime.js";
 
 const HOOK_SCRIPT_NAME = "agent-qa-cursor.mjs";
+const HOOK_SCRIPT_RELATIVE_PATH = `.cursor/hooks/${HOOK_SCRIPT_NAME}`;
 const HOOK_EVENTS = ["beforeSubmitPrompt", "stop", "sessionEnd"];
 const HOOK_COMMAND = `node ".cursor/hooks/${HOOK_SCRIPT_NAME}"`;
 const ACTIVATION = "automatic after workspace trust";
 const TRUST_NOTE = "Cursor runs project hooks only in a trusted workspace.";
 const HOOK_TIMEOUT_SECONDS = 10;
+const HOOK_SPEC = Object.freeze({
+  id: "cursor",
+  name: "Cursor",
+  eventPrefix: "cursor",
+  promptEvent: "beforeSubmitPrompt",
+  turnEndEvent: "stop",
+  sessionEndEvent: "sessionEnd",
+  eventNameFields: ["hook_event_name"],
+  sessionIdFields: ["conversation_id", "session_id"],
+  promptFields: ["prompt"],
+  promptIdFields: ["generation_id"],
+  turnIdFields: [],
+  cwdFields: [],
+  workspaceRootFields: ["workspace_roots"],
+  envProjectDir: null,
+  output: "cursor",
+  turnEndRequiresFullyIdle: false,
+});
+const CAPABILITIES = Object.freeze({
+  promptCapture: true,
+  turnEnd: true,
+  sessionEnd: true,
+  promptId: true,
+  turnId: false,
+  captureTiming: "prompt-submit",
+});
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -84,9 +115,9 @@ async function install({ cwd }) {
     hooks[eventName] = [...existing, newHandler()];
   }
 
-  const template = await readFile(new URL("./cursor-hook.mjs", import.meta.url), "utf8");
+  const script = await renderAgentHookScript(HOOK_SPEC);
   await mkdir(dirname(scriptPath), { recursive: true });
-  await writeFile(scriptPath, template, "utf8");
+  await writeFile(scriptPath, script, "utf8");
   await mkdir(dirname(hooksPath), { recursive: true });
 
   const version = settings.version ?? 1;
@@ -125,51 +156,29 @@ async function remove({ cwd }) {
   return { removed: true, hooksPath, scriptPath };
 }
 
-async function selfTest(scriptPath) {
-  const tempDir = await mkdtemp(join(os.tmpdir(), "agent-qa-cursor-hook-"));
-  try {
-    const tempHookDir = join(tempDir, ".cursor", "hooks");
-    await mkdir(tempHookDir, { recursive: true });
-    const tempScript = join(tempHookDir, HOOK_SCRIPT_NAME);
-    await writeFile(tempScript, await readFile(scriptPath, "utf8"), "utf8");
-
-    const result = spawnSync(process.execPath, [tempScript], {
-      cwd: tempDir,
-      encoding: "utf8",
-      input: JSON.stringify({
-        hook_event_name: "sessionEnd",
-        conversation_id: "agent-qa-status",
-        session_id: "agent-qa-status",
-        workspace_roots: [tempDir],
-      }),
-      timeout: 10000,
-    });
-    if (result.status !== 0) return false;
-
-    const eventsDir = join(tempDir, ".agent-qa", "events");
-    let files;
-    try {
-      files = await readdir(eventsDir);
-    } catch {
-      return false;
-    }
-    if (files.length !== 1) return false;
-
-    const event = JSON.parse(await readFile(join(eventsDir, files[0]), "utf8"));
-    return event.agent === "cursor" && event.type === "session.end";
-  } catch {
-    return false;
-  } finally {
-    await rm(tempDir, { recursive: true, force: true });
-  }
+async function selfTest(scriptPath, scriptText = null) {
+  return runHookSelfTest({
+    scriptPath,
+    scriptText,
+    relativeScriptPath: HOOK_SCRIPT_RELATIVE_PATH,
+    agentId: "cursor",
+    expectedType: "session.end",
+    payload: (tempDir) => ({
+      hook_event_name: "sessionEnd",
+      conversation_id: "agent-qa-status",
+      session_id: "agent-qa-status",
+      workspace_roots: [tempDir],
+    }),
+  });
 }
 
 async function status({ cwd }) {
   const hooksPath = hooksPathFor(cwd);
   const scriptPath = scriptPathFor(cwd);
   let scriptExists = true;
+  let scriptText = null;
   try {
-    await access(scriptPath);
+    scriptText = await readFile(scriptPath, "utf8");
   } catch {
     scriptExists = false;
   }
@@ -194,16 +203,20 @@ async function status({ cwd }) {
   const configuredEvents = HOOK_EVENTS.filter((eventName) => hasAgentQaHandler(hooks[eventName]));
   const configured = configuredEvents.length === HOOK_EVENTS.length;
   const installed = configured && scriptExists;
-  const working = installed ? await selfTest(scriptPath) : false;
+  const current = installed ? await isRenderedHookScriptCurrent(scriptText, HOOK_SPEC) : false;
+  const working = installed ? await selfTest(scriptPath, scriptText) : false;
 
   let state = "not-installed";
   let message = "Cursor integration is not installed. Run 'agent-qa integrations install' to install it.";
-  if (installed && working) {
+  if (installed && working && current) {
     state = "installed";
     message = `Cursor hooks are registered and the hook script works. ${TRUST_NOTE}`;
-  } else if (installed) {
+  } else if (installed && !working) {
     state = "not-working";
     message = "Cursor hooks are registered but the hook script self-test failed. Run 'agent-qa integrations install' to repair it.";
+  } else if (installed && !current) {
+    state = "outdated";
+    message = "Cursor hooks are registered but the hook script is older than the bundled Agent QA runtime. Run 'agent-qa integrations install' to update it.";
   } else if (configuredEvents.length > 0 || scriptExists) {
     state = "partial";
     message = "The Cursor integration is incomplete. Run 'agent-qa integrations install' to repair it.";
@@ -215,12 +228,16 @@ async function status({ cwd }) {
     implemented: true,
     installed,
     working,
+    current,
+    templateVersion: HOOK_RUNTIME_VERSION,
+    scriptExists,
     activation: ACTIVATION,
     state,
     message,
     hooksPath,
     scriptPath,
     events: HOOK_EVENTS,
+    capabilities: CAPABILITIES,
   };
 }
 
@@ -236,6 +253,9 @@ export const cursorAdapter = createAdapter({
   aliases: ["cursoride"],
   description: "Connects Cursor through project-level beforeSubmitPrompt, stop, and sessionEnd hooks.",
   implemented: true,
+  capabilities: CAPABILITIES,
+  activation: ACTIVATION,
+  trustNote: TRUST_NOTE,
   status,
   install,
   remove,
