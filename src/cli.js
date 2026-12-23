@@ -53,6 +53,25 @@ Commands:
   verify show <run-id>       Show a verification run and its verdicts
   verify completion <task-id> [--json]
                              Check task completion, evidence integrity, and workspace freshness
+  verify author configure [--provider <name>] [--model <model>] [--endpoint <url>]
+                             Configure the verification authoring AI provider
+  verify propose <run-id> [--include <path> ...] [--preview] [--allow-cloud]
+                             Draft reviewable verification proposals for a planned run
+  verify proposals <run-id> [--json]
+                             List proposals, statuses, and history for a run
+  verify proposal show <run-id> <proposal-id> [--json]
+                             Inspect one verification proposal
+  verify proposal accept <run-id> <proposal-id>
+                             Revalidate and accept a pending proposal into plan.json
+  verify proposal reject <run-id> <proposal-id> --reason <text>
+                             Reject a pending proposal and record the reason
+  verify coverage <run-id> [--json]
+                             Report verification coverage and every coverage gap
+
+Verification authoring providers:
+  Ollama: agent-qa verify author configure --provider ollama --model <model>
+  Google Gemini: set GEMINI_API_KEY in your environment, then run:
+          agent-qa verify author configure --provider gemini --model gemini-3.5-flash-lite
 
 Requirement extraction providers:
   Ollama: agent-qa requirements configure --provider ollama --model <model>

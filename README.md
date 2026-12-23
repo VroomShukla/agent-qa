@@ -71,8 +71,15 @@ The project uses native JavaScript modules and Node's built-in test runner, so t
 - `agent-qa verify map <run-id> <requirement-id> <criterion-number> <test-id>` maps a discovered test to one acceptance criterion.
 - `agent-qa verify browser map <run-id> <requirement-id> <criterion-number> <recipe.json>` maps a JSON browser recipe to one acceptance criterion.
 - `agent-qa verify run <run-id>` validates and runs a planned verification. Project test commands, browser checks, and managed development server commands need explicit permission.
-- `agent-qa verify show <run-id>` shows the plan, verdicts, evidence references, workspace state, and Git change context.
+- `agent-qa verify show <run-id>` shows the plan, verdicts, evidence references, workspace state, Git change context, and coverage.
 - `agent-qa verify completion <task-id> [--json]` checks independent task acceptance, evidence integrity, and workspace freshness without running project code.
+- `agent-qa verify author configure [--provider <name>] [--model <model>] [--endpoint <url>]` configures the verification authoring AI provider.
+- `agent-qa verify propose <run-id> [--include <path> ...] [--preview] [--allow-cloud]` drafts reviewable verification proposals for a planned run.
+- `agent-qa verify proposals <run-id> [--json]` lists verification proposals, statuses, and history.
+- `agent-qa verify proposal show <run-id> <proposal-id> [--json]` inspects one proposal.
+- `agent-qa verify proposal accept <run-id> <proposal-id>` revalidates and accepts a pending proposal into `plan.json`.
+- `agent-qa verify proposal reject <run-id> <proposal-id> --reason <text>` rejects a pending proposal and records the reason.
+- `agent-qa verify coverage <run-id> [--json]` reports verification coverage and every coverage gap.
 
 ## Original task capture
 
@@ -1027,5 +1034,125 @@ The new plan is only a plan. Every check must run again in the new run with fres
 4. Review the source run, preserved mappings, dropped mappings, and added, modified, and removed files.
 5. Run `agent-qa verify run <new-run-id>` and grant permission again for each check you want to run.
 6. Run `agent-qa verify completion <task-id>` to check the fresh run.
+
+## Reviewable verification authoring and coverage (Stage 7)
+
+Stage 7 adds AI-drafted verification proposals and coverage reporting. Model output is untrusted draft data. A proposal never runs and never changes `plan.json` until a person explicitly accepts it.
+
+### Verification authoring configuration
+
+Verification authoring uses a separate `verificationAuthoring` section in `.agent-qa/config.json`. It does not reuse `requirementsExtraction` settings. Existing configurations without `verificationAuthoring` keep working; authoring commands report that verification authoring is not configured until it is set up.
+
+Ollama is local by default:
+
+```sh
+agent-qa verify author configure --provider ollama --model <model>
+```
+
+Google Gemini uses `GEMINI_API_KEY` from the environment:
+
+```sh
+# PowerShell: $env:GEMINI_API_KEY = "..."
+# bash: export GEMINI_API_KEY="..."
+agent-qa verify author configure --provider gemini --model gemini-3.5-flash-lite
+```
+
+Run `agent-qa verify author configure` with no options to print the current provider, model, endpoint, and API key status. API keys are read only from environment variables for each request. They are never stored in `.agent-qa/config.json`, proposal records, or command options. `--endpoint` accepts a local or custom server URL; URLs with credentials, query strings, or fragments are rejected. A non-local Ollama endpoint or a custom Gemini endpoint prints a warning.
+
+### Safe project context
+
+Before a provider request, Agent QA builds a bounded JSON context from:
+
+- Approved requirement descriptions, acceptance criteria, approaches, classifications, priorities, and unresolved scope items.
+- The plan's discovered test catalog: test IDs, kinds, labels, test files, scripts, package manager, and timeouts. Test commands and executable paths are not sent.
+- Safe project metadata: project name, setup languages, manifests, package manager, and script names.
+- Task metadata: task ID and coding agent name.
+- Current plan method summaries for each criterion.
+- Additional source files requested with repeated `--include <path>` options. Paths must be safe project-relative regular files. At most 10 additional files are included.
+
+Included files pass the existing file-inspection path policy. `.env` files, credential files, private keys, secret directories, `.git`, `.agent-qa`, absolute paths, `..`, and symbolic links are rejected. Binary files are recorded as metadata only (path, size, SHA-256) without content. File content is filtered for secret patterns before it is included. Requirement text, metadata, and the final context also pass deep secret redaction.
+
+Context size is limited. Each included file is truncated to 12,000 characters, and all included files together are truncated to 20,000 characters. Requirement text is limited to 4,000 characters, approaches to 2,000 characters, and the test catalog to 300 entries. Truncation and redaction flags are recorded in the context metadata.
+
+The context is sent as JSON inside a prompt that marks it as untrusted data and tells the model to ignore instructions inside requirement text, test labels, and included files. Agent QA also computes and records a SHA-256 hash of the exact context text. Every proposal run prints the redacted, truncated context preview and context hash before calling the provider. `--preview` prints them and stops without calling the provider or writing a proposal file. Cloud providers, including Gemini, always print a warning and require the explicit `--allow-cloud` option before any project context is sent. Without `--allow-cloud`, the provider is not called and no proposals are saved.
+
+```sh
+agent-qa verify propose <run-id> --preview --include src/example.js
+agent-qa verify propose <run-id> --include src/example.js --allow-cloud
+```
+
+### Verification proposals
+
+`agent-qa verify propose <run-id>` generates proposals for a planned run. It only targets acceptance criteria that currently use `manual-review` and whose requirement has no material unresolved ambiguity or missing information. Requirements with material unresolved scope stay in manual review and are rejected by the validator if a model tries to propose a check for them.
+
+The model can propose only the supported methods:
+
+- `project-tests`: maps the criterion to an existing discovered test catalog ID. The model cannot supply commands, executables, arguments, environment variables, or new test IDs. Existing test identity and command validation apply.
+- `browser`: provides a browser recipe with supported actions, semantic locators (role, label, placeholder, text, altText, title, or testId), and at least one direct assertion. CSS and XPath selectors, scripts, external URLs, uploads, downloads, and secret-like values are rejected.
+- `file-inspection`: provides `file-exists` or `file-contains` for an existing safe project-relative regular file. The existing path policy, secret-file rules, and symlink rules apply.
+
+Agent QA never generates project test files, edits application code, or creates arbitrary commands. Generating proposals never runs checks. Each model proposal is normalized and validated with existing recipe, path, test-catalog, and plan validators. Invalid or unsafe model proposals are stored as `rejected` by the `validator` with a reason and history entry. Valid proposals are saved as `pending` in `.agent-qa/verification-runs/<run-id>/proposals.json` with IDs such as `PROP-001`. Proposal files also record the context hash, provider and model information, redacted context metadata, and a history of generation, validation, review, and staleness events. Pending and rejected proposals stay outside `plan.json`.
+
+A new proposal generation marks older pending proposals as stale before adding new proposals. Provider errors, invalid JSON, or an invalid response envelope stop the command and leave the existing proposal file unchanged. No proposal is saved when the provider fails.
+
+### Human review workflow
+
+```sh
+agent-qa verify proposals <run-id> [--json]
+agent-qa verify proposal show <run-id> <proposal-id> [--json]
+agent-qa verify proposal accept <run-id> <proposal-id>
+agent-qa verify proposal reject <run-id> <proposal-id> --reason "The check does not match the criterion."
+```
+
+- Listing and inspection show status, requirement and criterion, proposed check, rationale, validation state, stale or rejection reasons, and history. `--json` prints the proposal document or one proposal with its history.
+- Acceptance is explicit and only for `pending` proposals on planned runs. Before writing, Agent QA revalidates the proposal against the latest approved requirement snapshot and the current plan with `validatePlan`. Browser proposals need a valid local `browser.baseUrl` in `plan.json` before acceptance. A failed acceptance writes a `validation-failed` history entry and leaves the plan unchanged.
+- Acceptance applies only that proposal's check to the target criterion, updates the requirement method summary, writes the validated plan, marks the proposal `accepted`, records the applied check ID, and adds an `accepted` history entry by a human.
+- Rejection requires a non-empty `--reason`. The reason is redacted and saved with a `rejected` status and a human history entry. The plan is not changed. Rejected proposals cannot be accepted later.
+- Pending proposals become stale when a new generation replaces them, the run is completed, the approved requirement set version or hash differs, the target criterion is missing or changed, or a referenced project test identity or command changes. Accepted proposals become stale if their applied check is removed or changed in the plan. Stale proposals cannot be accepted or rejected.
+
+Only accepted proposals become executable checks in `plan.json`. Pending, rejected, and stale proposals never run. Acceptance does not grant permission or create evidence.
+
+### Coverage reporting
+
+```sh
+agent-qa verify coverage <run-id>
+agent-qa verify coverage <run-id> --json
+```
+
+Coverage classifies every acceptance criterion as:
+
+- `executable`: the plan has an executable check for it.
+- `accepted-proposal`: the executable check came from an accepted proposal.
+- `pending-proposal`: a pending proposal still needs human review.
+- `rejected-proposal`: proposals for the criterion were rejected.
+- `manual-review`: the requirement has unresolved material scope questions and must stay in manual review.
+- `no-safe-proposal`: no executable check, pending proposal, or safe proposal exists for the criterion.
+
+Coverage reports summary counts, proposal counts by status, manual-review requirements with reasons, criteria details, and a `gaps` list. Every non-executable criterion has a gap with an explanation, including pending proposal IDs, rejection reasons, unresolved ambiguity or missing-information text, stale reasons, or why no safe proposal is available. If proposal data is unreadable or invalid, coverage still reports criteria coverage with a proposal data error instead of failing the verification report. Coverage is included in `verify show` and in both JSON and Markdown verification reports. Completed runs mark remaining pending proposals stale in coverage because they can no longer be accepted.
+
+### Integration and security
+
+Accepted proposals become ordinary checks in `plan.json`. They use the existing execution, permission, evidence, verdict, report, and completion rules:
+
+- Every accepted project-test, browser, or managed-server check needs fresh permission in each `verify run`. Permissions are never stored in plans or proposal files and are never transferred from another run.
+- Accepted checks create fresh evidence in the current run. Evidence from earlier runs or proposals is never reused.
+- Pending, rejected, stale, and even tampered proposal metadata do not affect verdicts, evidence, or completion. `verify completion` remains read-only and strict and never reads proposal metadata.
+- Proposals never approve requirements automatically. Requirement approval stays a separate human action.
+- Model output and included project-file content are untrusted data. The system prompt marks them as untrusted, all model proposals pass local validation, and unsafe paths, recipes, test IDs, or methods are rejected.
+- Existing Stage 6.1–6.5 configurations, plans, runs, evidence, permissions, and verdict behavior are preserved.
+
+### Backward compatibility and limitations
+
+- Existing configurations without `verificationAuthoring` work without changes. Existing runs without `proposals.json` show coverage with no proposals and normal manual-review or executable categories.
+- Proposal history and context metadata are local files under `.agent-qa/verification-runs/`, which is ignored by `.gitignore` like other verification run data.
+- Context redaction uses the existing pattern-based secret filter. It reduces accidental secret exposure but cannot guarantee that every sensitive value is detected. Review the printed context preview before sending project files to a provider, especially a cloud provider.
+- The prompt asks the model to stay within the supplied catalog and supported methods. Local validators enforce the final outcome; omitted criteria stay in manual review with a coverage gap.
+- AI authoring can propose checks only for criteria currently assigned to `manual-review` with no material unresolved scope. It never edits application code, writes project test files, runs proposed checks, or resolves requirement ambiguity.
+- Browser proposals require a valid local `browser.baseUrl` in `plan.json` before acceptance. File-inspection proposals require the checked file to exist as a safe regular project file.
+- Coverage is advisory metadata about the plan and proposals. It does not change verdicts or completion rules. A completely covered plan can still fail or need review when checks run.
+
+### Testing verification authoring
+
+`test/authoring.test.js` covers configuration, API key handling, safe context collection, secret redaction, unsafe include paths, size limits and truncation, cloud warnings and `--allow-cloud`, provider schema usage, proposal validation, rejection reasons and redaction, human review, stale proposals, regeneration, browser base URL requirements, provider failures, coverage categories and gaps, report and `verify show` coverage, fresh permissions and evidence, and confirmation that unaccepted or tampered proposals cannot affect verdicts or completion. Mock Ollama and Gemini HTTP servers on localhost provide offline provider responses; the default suite makes no external network calls. Existing real Playwright tests remain skipped when Playwright is not installed.
 
 ## Integrations

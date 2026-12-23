@@ -91,7 +91,7 @@ function isWithinRoot(root, target) {
   );
 }
 
-async function resolveProjectFile(projectRoot, relativePath) {
+export async function resolveProjectFile(projectRoot, relativePath) {
   const validated = validateRelativeProjectPath(relativePath);
   if (!validated.valid) {
     return { status: "blocked", rule: "outside-project", message: validated.error };

@@ -64,6 +64,8 @@ import {
   writeJsonExclusive,
   writeTextExclusive,
 } from "./store.js";
+import { computeCoverage } from "./authoring/coverage.js";
+import { readProposalDocument } from "./authoring/proposals.js";
 import { buildReusedPlan } from "./reverification.js";
 import { collectGitChangeContext } from "./workspace/git-changes.js";
 import {
@@ -1687,6 +1689,35 @@ export async function executeVerificationRun({
   };
   await writeJsonExclusive(runVerdictsPath(cwd, runId), verdictsDocument);
 
+  let coverage = null;
+  const completedRunView = { ...run, status: VERIFICATION_RUN_STATUS.COMPLETED };
+  try {
+    const proposalResult = await readProposalDocument({
+      cwd,
+      runId,
+      run: completedRunView,
+      snapshot,
+      plan,
+      persist: false,
+      now: () => new Date(completedAt),
+    });
+    coverage = computeCoverage({
+      run: completedRunView,
+      plan,
+      snapshot,
+      proposalDocument: proposalResult.doc,
+      generatedAt: completedAt,
+    });
+  } catch (error) {
+    coverage = computeCoverage({
+      run: completedRunView,
+      plan,
+      snapshot,
+      proposalDocument: null,
+      proposalError: error?.message ?? "Proposal data could not be read.",
+      generatedAt: completedAt,
+    });
+  }
   const reportPaths = {
     json: runReportPath(cwd, runId, "json"),
     markdown: runReportPath(cwd, runId, "md"),
@@ -1701,6 +1732,7 @@ export async function executeVerificationRun({
     planHash,
     context: safeContext,
     contextHash,
+    coverage,
     generatedAt: completedAt,
   });
   await writeTextExclusive(reportPaths.json, serializeJson(report));

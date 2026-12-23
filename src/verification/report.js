@@ -1,5 +1,6 @@
 import { VERIFICATION_METHODS, VERIFICATION_SCHEMA_VERSION } from "./constants.js";
 import { describeBrowserStep } from "./browser/recipe.js";
+import { formatCoverageMarkdownLines } from "./authoring/coverage.js";
 import { redactDeep, redactSecrets } from "./redact.js";
 
 const NO_PROJECT_TEST_LIMITATIONS = [
@@ -46,6 +47,12 @@ const WORKSPACE_LIMITATIONS = [
 const REVERIFICATION_LIMITATIONS = [
   "Re-verification reuses only tested plan mappings and settings. It never reuses evidence, verdicts, reports, completion results, or permissions. Every check runs again in the new run.",
   "File-level change lists come from metadata-only inventories and are limited to non-excluded files within workspace scan limits. Older source runs without an inventory report file changes as unavailable.",
+];
+
+const AUTHORING_LIMITATIONS = [
+  "Verification proposals and coverage are advisory authoring metadata. Pending, rejected, and stale proposals never run and never change verdicts, evidence, permissions, or task completion.",
+  "Verification authoring sends approved requirements, test catalog metadata, and explicitly included project files to the configured AI provider after redaction and truncation. Model output is untrusted and validated locally before acceptance.",
+  "Only a person can accept a proposal. Accepted checks still need fresh permission and fresh evidence in the current run.",
 ];
 
 function appendReverificationMarkdown(lines, derivedFrom, mappingReview) {
@@ -688,6 +695,7 @@ export function buildVerificationReport({
   planHash,
   context = null,
   contextHash = null,
+  coverage = null,
   generatedAt = new Date().toISOString(),
 }) {
   const artifacts = relativeArtifacts(run.id);
@@ -724,6 +732,7 @@ export function buildVerificationReport({
       : baseLimitations),
     ...WORKSPACE_LIMITATIONS,
     ...(plan.derivedFrom ? REVERIFICATION_LIMITATIONS : []),
+    ...AUTHORING_LIMITATIONS,
   ];
   const report = redactDeep({
     schemaVersion: VERIFICATION_SCHEMA_VERSION,
@@ -759,6 +768,7 @@ export function buildVerificationReport({
     projectTests,
     browser,
     server,
+    coverage: coverage ?? null,
     workspace: context?.workspace ?? null,
     gitChanges: context?.gitChanges ?? null,
     derivedFrom: plan.derivedFrom ?? null,
@@ -1011,6 +1021,7 @@ export function buildVerificationReport({
     report.gitChanges,
     report.contextHash,
   );
+  lines.push(...formatCoverageMarkdownLines(report.coverage));
 
   lines.push(
     "## Scope and limitations",

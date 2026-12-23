@@ -18,6 +18,8 @@ import { verifyEvidenceIntegrity } from "./evidence.js";
 import { VerificationError } from "./errors.js";
 import { discoverProjectTests } from "./project-tests/discovery.js";
 import { evaluateTaskCompletion } from "./acceptance.js";
+import { formatCoverageText, loadRunCoverage } from "./authoring/coverage.js";
+import { runAuthoringVerifyCommand } from "./authoring/commands.js";
 import {
   createVerificationPlan,
   executeVerificationRun,
@@ -54,6 +56,25 @@ Commands:
   completion <task-id> [--json]
                      Check whether the task is complete and its evidence is fresh (read-only)
   discover [--json]  List project test scripts and test files (read-only)
+  author configure [--provider <name>] [--model <model>] [--endpoint <url>]
+                     Configure the AI provider and model for verification authoring
+  propose <run-id> [--include <path> ...] [--preview] [--allow-cloud]
+                     Draft reviewable verification proposals (untrusted until accepted)
+  proposals <run-id> [--json]
+                     List proposals, statuses, and history for a run
+  proposal show <run-id> <proposal-id> [--json]
+                     Inspect one proposal and its history
+  proposal accept <run-id> <proposal-id>
+                     Revalidate and accept one pending proposal into plan.json
+  proposal reject <run-id> <proposal-id> --reason <text>
+                     Reject one pending proposal and record the reason
+  coverage <run-id> [--json]
+                     Report executable criteria, proposals, manual review, and coverage gaps
+
+Authoring providers:
+  Ollama: agent-qa verify author configure --provider ollama --model <model>
+  Google Gemini: set GEMINI_API_KEY in your environment, then run:
+          agent-qa verify author configure --provider gemini --model gemini-3.5-flash-lite
 
 Methods:
   file-inspection    Read-only checks of explicit project files
@@ -1396,6 +1417,15 @@ async function runCompletionCommand({ args, cwd, output, errorOutput }) {
   }
 }
 
+async function appendCoverageToShow(lines, cwd, runId) {
+  try {
+    const coverage = await loadRunCoverage({ cwd, runId, persist: false });
+    lines.push("", formatCoverageText(coverage).trimEnd());
+  } catch (error) {
+    lines.push("", "Verification coverage: unavailable", `  ${error.message}`);
+  }
+}
+
 async function runShowCommand({ runId, cwd, output, errorOutput }) {
   try {
     const config = await requireInitialized(cwd);
@@ -1420,6 +1450,7 @@ async function runShowCommand({ runId, cwd, output, errorOutput }) {
       lines.push("", "Requirements:");
       printPlanRequirements(lines, plan, cwd);
       printTestCatalog(lines, plan, cwd);
+      await appendCoverageToShow(lines, cwd, runId);
       lines.push(
         "",
         `Map tests with 'agent-qa verify map ${runId} <requirement-id> <criterion-number> <test-id>', map a browser recipe with 'agent-qa verify browser map ${runId} <requirement-id> <criterion-number> <recipe.json>', or edit the plan JSON.`,
@@ -1548,6 +1579,7 @@ async function runShowCommand({ runId, cwd, output, errorOutput }) {
         lines.push("", "Warning: evidence integrity check failed.");
         for (const error of integrity.errors) lines.push(`  - ${error}`);
       }
+      await appendCoverageToShow(lines, cwd, runId);
       lines.push("", "Files:");
       lines.push(`  Run: ${runFilePath(cwd, runId)}`);
       lines.push(`  Plan: ${runPlanPath(cwd, runId)}`);
@@ -1639,6 +1671,21 @@ export async function runVerifyCommand({
   }
   if (command === "completion") {
     return runCompletionCommand({ args: rest, cwd, output, errorOutput: errors });
+  }
+  if (
+    command === "author" ||
+    command === "propose" ||
+    command === "proposals" ||
+    command === "proposal" ||
+    command === "coverage"
+  ) {
+    return runAuthoringVerifyCommand({
+      command,
+      args: rest,
+      cwd,
+      output,
+      errorOutput: errors,
+    });
   }
   errors.write(
     `Unknown verify command or option: ${args.join(" ")}\nRun 'agent-qa verify --help' to see available commands.\n`,
