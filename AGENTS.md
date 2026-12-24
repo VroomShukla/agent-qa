@@ -1,12 +1,14 @@
-# ChatGPT project context
+# Guidance for coding agents
 
-This directory is a local mirror of the ChatGPT project “Agent QA”.
+Veriqo is an open-source verification tool. Coding agents may help with changes to this repository.
 
-- Treat every file under `sources/` as read-only reference material.
-- Do not edit, rename, move, or delete synced project files.
-- These files may be replaced the next time a task is created from this ChatGPT project.
-
-
-## Project instructions
-
-This project has no custom instructions.
+- Follow the existing small-module design and native ESM style.
+- Keep the verification engine independent of coding-agent integrations.
+- Preserve existing task, event, requirement, plan, evidence, and report formats unless the change includes a migration and tests.
+- Preserve the legacy `.agent-qa` storage path and installed `agent-qa-*` hook names for compatibility.
+- Do not add runtime dependencies.
+- Keep prompt capture opt-in, file writes inside the intended project, and execution permission checks explicit.
+- Run `npm run build` and `npm test` before handoff.
+- Keep default tests offline. Do not claim real-agent or browser validation unless it was run.
+- Never commit local `.agent-qa/` data, prompts, evidence, API keys, or personal machine paths.
+- Add regression tests for behavior changes and keep documentation accurate.

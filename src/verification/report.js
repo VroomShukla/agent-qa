@@ -11,7 +11,7 @@ const NO_PROJECT_TEST_LIMITATIONS = [
 ];
 
 const PROJECT_TEST_LIMITATIONS = [
-  "Project tests execute project code with the operating system permissions of the Agent QA process. This is not a security sandbox.",
+  "Project tests execute project code with the operating system permissions of the Veriqo process. This is not a security sandbox.",
   "A project test command runs only after explicit permission for that check in this run. Permission is not saved or reused.",
   "Test coverage depends on the explicit mapping between tests and acceptance criteria. A successful test suite does not pass unmapped requirements.",
   "A test runner that does not report parseable test results cannot produce PASS from exit code zero alone.",
@@ -20,7 +20,7 @@ const PROJECT_TEST_LIMITATIONS = [
 ];
 
 const BROWSER_BASE_LIMITATIONS = [
-  "Browser checks drive Chromium through Playwright with the operating system permissions of the Agent QA process. This is not a security sandbox.",
+  "Browser checks drive Chromium through Playwright with the operating system permissions of the Veriqo process. This is not a security sandbox.",
   "A browser check runs only after explicit permission for that check in this run. Permission is not saved or reused.",
   "Browser navigation and requests are limited to localhost, 127.0.0.1, and ::1 origins. External requests, downloads, uploads, popups, file URLs, and new tabs are blocked.",
   "A passing browser check needs direct assertion evidence with no unexpected browser errors or failed requests. A screenshot alone never gives PASS.",
@@ -29,11 +29,11 @@ const BROWSER_BASE_LIMITATIONS = [
 ];
 
 const BROWSER_EXISTING_SERVER_LIMITATIONS = [
-  "This run uses an already-running local application. Agent QA did not start or stop a development server.",
+  "This run uses an already-running local application. Veriqo did not start or stop a development server.",
 ];
 
 const BROWSER_MANAGED_SERVER_LIMITATIONS = [
-  "Agent QA starts the configured development server only after explicit permission for this run and stops only the process tree it started. It does not stop servers it did not start.",
+  "Veriqo starts the configured development server only after explicit permission for this run and stops only the process tree it started. It does not stop servers it did not start.",
   "Server readiness is detected by repeated local HTTP requests to browser.baseUrl. Readiness timeouts, early exits, and server start failures give NEEDS REVIEW. Missing configuration, invalid commands, missing executables, port conflicts, and denied permission give NOT TESTED.",
   "Development server commands run with the minimal environment allowlist and without secret environment variables. Server output is redacted and truncated.",
 ];
@@ -41,7 +41,7 @@ const BROWSER_MANAGED_SERVER_LIMITATIONS = [
 const WORKSPACE_LIMITATIONS = [
   "Workspace fingerprints cover only non-excluded project files within fixed limits. Workspace states also store metadata-only file inventories with relative paths, sizes, and hashes only, never file contents. Secret files, symbolic links, dependencies, build outputs, and caches are excluded and can change without changing the fingerprint or inventory.",
   "Git change context is optional. It records paths and status codes only, not diff contents. It can be unavailable outside Git or when Git information cannot be read.",
-  "A passing verification run does not prove task completion. Run 'agent-qa verify completion <task-id>' to check freshness and integrity for task acceptance.",
+  "A passing verification run does not prove task completion. Run 'veriqo verify completion <task-id>' to check freshness and integrity for task acceptance.",
 ];
 
 const REVERIFICATION_LIMITATIONS = [
@@ -184,7 +184,7 @@ function appendWorkspaceContextMarkdown(lines, workspace, gitChanges, contextHas
     `- **Untracked paths:** ${gitChanges.counts?.untracked ?? 0}`,
     `- **Truncated:** ${gitChanges.truncated ? "yes" : "no"}`,
     `- **Sensitive paths omitted:** ${gitChanges.sensitiveSkipped ?? 0}`,
-    `- **Agent QA paths omitted:** ${gitChanges.agentQaExcluded ?? 0}`,
+    `- **Veriqo paths omitted:** ${gitChanges.agentQaExcluded ?? 0}`,
     "- No diff contents were stored.",
   );
   const pushPaths = (label, items) => {
@@ -438,7 +438,7 @@ function appendServerEvidenceMarkdown(lines, server, runId) {
     `- Failed servers: ${summary.failedServers}`,
     `- Cleanup failed: ${summary.cleanupFailed}`,
     `- Permission denied: ${summary.permissionDenied}`,
-    `- Started by Agent QA: ${summary.startedByAgentQa}`,
+    `- Started by Veriqo: ${summary.startedByAgentQa}`,
     "",
   );
   for (const lifecycle of server.lifecycles) {
@@ -469,7 +469,7 @@ function appendServerEvidenceMarkdown(lines, server, runId) {
       `- **Permission:** ${permission.granted ? `granted (${permission.mode ?? "explicit"})` : `not granted (${permission.mode ?? "not requested"})`}`,
       `- **Base URL:** ${lifecycle.baseUrl ?? "unknown"}`,
       `- **Readiness:** timeout ${lifecycle.readinessTimeoutMs ?? "unknown"} ms; ready at ${lifecycle.readyAt ?? "not ready"}; probes ${lifecycle.readinessProbes ?? 0}; duration ${lifecycle.readinessDurationMs ?? "unknown"} ms`,
-      `- **Started by Agent QA:** ${lifecycle.startedByAgentQa ? "yes" : "no"}`,
+      `- **Started by Veriqo:** ${lifecycle.startedByAgentQa ? "yes" : "no"}`,
       `- **Started:** ${lifecycle.startedAt ?? "not run"}`,
       `- **Process:** pid ${lifecycle.process?.pid ?? "none"}; exit code ${lifecycle.process?.exitCode ?? "none"}; signal ${lifecycle.process?.signal ?? "none"}`,
       `- **Cleanup:** attempted ${stop.attempted ? "yes" : "no"}; completed ${stop.completed ? "yes" : "no"}; method ${stop.method ?? "unknown"}; forced ${stop.forced ? "yes" : "no"}; stopped at ${stop.stoppedAt ?? "not stopped"}; duration ${stop.durationMs ?? "unknown"} ms`,
@@ -542,7 +542,7 @@ function appendBrowserEvidenceMarkdown(lines, browser, runId) {
     );
     if (check.server) {
       lines.push(
-        `- **Development server:** ${check.server.mode ?? "managed"} (${check.server.result ?? "unknown"}); started by Agent QA: ${check.server.startedByAgentQa ? "yes" : "no"}`,
+        `- **Development server:** ${check.server.mode ?? "managed"} (${check.server.result ?? "unknown"}); started by Veriqo: ${check.server.startedByAgentQa ? "yes" : "no"}`,
       );
     }
     if (check.policy?.message) lines.push(`- **Policy:** ${check.policy.message}`);
@@ -782,7 +782,7 @@ export function buildVerificationReport({
   });
 
   const lines = [
-    "# Agent QA Verification Report",
+    "# Veriqo Verification Report",
     "",
     `- Run: \`${report.runId}\``,
     `- Task: \`${report.taskId}\``,

@@ -1,5 +1,8 @@
-import { readFile } from "node:fs/promises";
 import { RequirementsError } from "../requirements/errors.js";
+import {
+  isStorageSafetyError,
+  readStorageFile,
+} from "../storage/safe-storage.js";
 import { buildRequirementScopeItems } from "../requirements/scope.js";
 import {
   computeRequirementSetHash,
@@ -451,7 +454,9 @@ export async function evaluateTaskCompletion({
   let snapshot = null;
   let snapshotText = null;
   try {
-    snapshotText = await readFile(runSnapshotPath(cwd, runId), "utf8");
+    snapshotText = await readStorageFile(cwd, runSnapshotPath(cwd, runId), {
+      encoding: "utf8",
+    });
     if (
       runRequirementSet &&
       computeRequirementSetHash(snapshotText) !== runRequirementSet.contentHash
@@ -481,6 +486,7 @@ export async function evaluateTaskCompletion({
       addIssue("Requirement snapshot is not valid JSON.");
     }
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     addIssue(`Requirement snapshot could not be read (${errorSummary(error)}).`);
   }
 
@@ -532,6 +538,7 @@ export async function evaluateTaskCompletion({
       }
     }
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     addIssue(
       error instanceof RequirementsError
         ? error.message
@@ -569,6 +576,7 @@ export async function evaluateTaskCompletion({
         }
       }
     } catch (error) {
+      if (isStorageSafetyError(error)) throw error;
       addIssue(
         error instanceof RequirementsError
           ? error.message
@@ -598,6 +606,7 @@ export async function evaluateTaskCompletion({
       }
     }
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     addIssue(`Plan file could not be read (${errorSummary(error)}).`);
   }
 
@@ -606,6 +615,7 @@ export async function evaluateTaskCompletion({
     const verdictResult = await readRunVerdicts(cwd, runId);
     verdictsDocument = verdictResult.data;
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     addIssue(`Verdicts could not be read (${errorSummary(error)}).`);
   }
 
@@ -653,6 +663,7 @@ export async function evaluateTaskCompletion({
       );
     }
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     addIssue(`Evidence integrity check could not run (${errorSummary(error)}).`);
   }
 
@@ -695,7 +706,9 @@ export async function evaluateTaskCompletion({
   } else {
     let contextText;
     try {
-      contextText = await readFile(runContextPath(cwd, runId), "utf8");
+      contextText = await readStorageFile(cwd, runContextPath(cwd, runId), {
+        encoding: "utf8",
+      });
       if (computeRequirementSetHash(contextText) !== latestRun.contextHash) {
         addIssue("Workspace context file hash does not match the run record.");
         noteWorkspaceStatus("invalid");
@@ -720,6 +733,7 @@ export async function evaluateTaskCompletion({
         }
       }
     } catch (error) {
+      if (isStorageSafetyError(error)) throw error;
       addIssue(`Workspace context file could not be read (${errorSummary(error)}).`);
       noteWorkspaceStatus("missing");
     }
@@ -733,11 +747,14 @@ export async function evaluateTaskCompletion({
       addIssue("The latest completed run has no valid evidence index hash.");
     } else {
       try {
-        const indexText = await readFile(runEvidenceIndexPath(cwd, runId), "utf8");
+        const indexText = await readStorageFile(cwd, runEvidenceIndexPath(cwd, runId), {
+          encoding: "utf8",
+        });
         if (computeRequirementSetHash(indexText) !== latestRun.evidenceIndexHash) {
           addIssue("Evidence index hash does not match the run record.");
         }
       } catch (error) {
+        if (isStorageSafetyError(error)) throw error;
         addIssue(`Evidence index could not be read (${errorSummary(error)}).`);
       }
     }

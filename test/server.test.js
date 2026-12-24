@@ -380,6 +380,33 @@ writeFileSync("should-not-run.marker", "ran");
 console.log("marker written");
 `;
 
+const TREE_SERVER_SCRIPT = `
+import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+const port = Number(process.argv[2]);
+const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+  stdio: "ignore",
+  windowsHide: true,
+});
+writeFileSync("tree.pids.json", JSON.stringify({ parent: process.pid, child: child.pid }));
+const server = createServer((request, response) => {
+  response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+  response.end("<!doctype html><html><body><h1>Tree Ready</h1></body></html>");
+});
+server.listen(port, "127.0.0.1", () => console.log("tree server ready"));
+`;
+
+const WRAPPER_SERVER_SCRIPT = `
+import { createServer } from "node:http";
+const port = Number(process.argv[2]);
+const server = createServer((request, response) => {
+  response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+  response.end("<!doctype html><html><body><h1>Wrapper Ready</h1></body></html>");
+});
+server.listen(port, "127.0.0.1", () => console.log("wrapper server ready"));
+`;
+
 test("development server command parsing and plan validation enforce safe server settings", () => {
   const parsed = parseDevelopmentServerCommand('node server.mjs --host "127.0.0.1" --port 4173');
   assert.equal(parsed.valid, true, parsed.error);
@@ -754,7 +781,7 @@ test("managed development server run passes with server evidence, permission, re
     false,
   );
   assert.match(result.markdown, /## Development server evidence/);
-  assert.match(result.markdown, /Development server started, became ready, and was stopped by Agent QA\./);
+  assert.match(result.markdown, /Development server started, became ready, and was stopped by Veriqo\./);
   assert.match(result.markdown, /fixture ready/);
   assert.equal(result.markdown.includes(secretValue), false);
 
@@ -788,7 +815,7 @@ test("managed development server run passes with server evidence, permission, re
   assert.equal(shown.status, 0, shown.stderr);
   assert.match(shown.stdout, /Development server evidence:/);
   assert.match(shown.stdout, /Result: ready/);
-  assert.match(shown.stdout, /started by Agent QA: yes/);
+  assert.match(shown.stdout, /started by Veriqo: yes/);
   assert.match(shown.stdout, /Stop: attempted yes; completed yes/);
   assert.match(shown.stdout, /Browser verification evidence:/);
   const reportOnDisk = JSON.parse(
@@ -1233,7 +1260,7 @@ test("CLI parser and permission prompter handle --allow-server and server prompt
   assert.equal(parsed.allowedServer, true);
   assert.deepEqual([...parsed.allowedBrowserCheckIds], ["CHK-001"]);
   assert.equal(parseRunArgs(["run-test"]).allowedServer, false);
-  assert.match(parseRunArgs(["run-test", "--allow-server", "extra"]).error, /Usage: agent-qa verify run/);
+  assert.match(parseRunArgs(["run-test", "--allow-server", "extra"]).error, /Usage: veriqo verify run/);
 
   let flagOutput = "";
   const flagPrompter = createPermissionPrompter({
@@ -1338,3 +1365,109 @@ test("CLI verify run prompts for server permission and denial completes with NOT
   assert.equal(report.server.lifecycles[0].permission.mode, "prompt");
   assert.equal(report.browser.checks[0].result, "server-permission-denied");
 });
+
+test("managed development server stops child processes spawned by the server", async (t) => {
+  const cwd = await tempDir(t);
+  await writeFile(join(cwd, "tree-server.mjs"), TREE_SERVER_SCRIPT);
+  const port = await getFreePort();
+  const handle = await startDevelopmentServer({
+    command: `node tree-server.mjs ${port}`,
+    cwd,
+    baseUrl: `http://127.0.0.1:${port}`,
+    readinessTimeoutMs: 5000,
+    pollIntervalMs: 50,
+    probeTimeoutMs: 500,
+    env: envWithNodeOnPath(),
+  });
+  t.after(async () => {
+    await handle.stop();
+  });
+
+  const pids = JSON.parse(await readFile(join(cwd, "tree.pids.json"), "utf8"));
+  assert.ok(Number.isInteger(pids.parent) && pids.parent > 0);
+  assert.ok(Number.isInteger(pids.child) && pids.child > 0);
+  t.after(() => {
+    for (const pid of [pids.parent, pids.child]) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // The process already exited.
+      }
+    }
+  });
+
+  const stopped = await handle.stop();
+  assert.equal(stopped.completed, true, stopped.error ?? "stop did not complete");
+  assert.equal(stopped.method, process.platform === "win32" ? "taskkill-tree" : "process-group");
+  const gone = await waitFor(
+    () =>
+      [pids.parent, pids.child].every((pid) => {
+        try {
+          process.kill(pid, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      }),
+    { timeoutMs: 5000, intervalMs: 100 },
+  );
+  assert.equal(gone, true, `child processes are still alive: ${JSON.stringify(pids)}`);
+});
+
+test(
+  "managed development server runs Windows .cmd and .bat wrappers",
+  {
+    skip:
+      process.platform !== "win32"
+        ? "Windows .cmd and .bat wrapper execution is Windows-specific."
+        : false,
+  },
+  async (t) => {
+    for (const extension of ["cmd", "bat"]) {
+      await t.test(`.${extension}`, async (t2) => {
+        const base = await tempDir(t2);
+        const cwd = join(base, "cmd wrapper caf\u00e9");
+        await mkdir(cwd, { recursive: true });
+        await writeFile(join(cwd, "wrapper-server.mjs"), WRAPPER_SERVER_SCRIPT);
+        const wrapperBase = `wrapper-${extension}-server`;
+        const wrapperPath = join(cwd, `${wrapperBase}.${extension}`);
+        await writeFile(
+          wrapperPath,
+          `@echo off\r\nnode "%~dp0wrapper-server.mjs" %*\r\n`,
+          "utf8",
+        );
+        const port = await getFreePort();
+        const env = envWithNodeOnPath({ PATH: `${cwd}${delimiter}${envWithNodeOnPath().PATH}` });
+        const parsed = parseDevelopmentServerCommand(`${wrapperBase} ${port}`);
+        assert.equal(parsed.valid, true, parsed.error);
+        const resolved = await resolveDevelopmentServerCommand({
+          parsed,
+          cwd,
+          env,
+          platform: process.platform,
+        });
+        assert.equal(resolved.valid, true, resolved.error);
+        assert.equal(resolved.windowsWrapper, "cmd.exe");
+
+        const handle = await startDevelopmentServer({
+          command: `${wrapperBase} ${port}`,
+          cwd,
+          baseUrl: `http://127.0.0.1:${port}`,
+          readinessTimeoutMs: 5000,
+          pollIntervalMs: 50,
+          probeTimeoutMs: 500,
+          env,
+        });
+        t2.after(async () => {
+          await handle.stop();
+        });
+        const probe = await probeHttpReadiness(`http://127.0.0.1:${port}`, { timeoutMs: 1000 });
+        assert.equal(probe.ready, true);
+        assert.equal(handle.record.status, "ready");
+        assert.equal(handle.record.command.windowsWrapper, "cmd.exe");
+        const stopped = await handle.stop();
+        assert.equal(stopped.completed, true, stopped.error ?? "stop did not complete");
+      });
+    }
+  },
+);

@@ -27,11 +27,11 @@ export const MAX_FILL_VALUE_LENGTH = 1000;
 export const LOCAL_HOSTS = Object.freeze(["localhost", "127.0.0.1", "[::1]"]);
 
 export const BROWSER_SETUP_INSTRUCTIONS = Object.freeze([
-  "Install Playwright in the project where you run Agent QA:",
+  "Install Playwright in the project where you run Veriqo:",
   "  npm install --save-dev playwright",
   "Install the Chromium browser:",
   "  npx playwright install chromium",
-  "Agent QA does not install Playwright or browsers automatically.",
+  "Veriqo does not install Playwright or browsers automatically.",
 ]);
 
 export function isPlainObject(value) {

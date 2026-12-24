@@ -99,7 +99,7 @@ test("OpenAI Codex install refuses to overwrite invalid hooks.json", async (t) =
   assert.equal(await readFile(join(codexDir, "hooks.json"), "utf8"), "not json\n");
 });
 
-test("OpenAI Codex remove deletes only Agent QA hooks and script", async (t) => {
+test("OpenAI Codex remove deletes only Veriqo hooks and script", async (t) => {
   const cwd = await tempProject(t);
   const codexDir = join(cwd, ".codex");
   await mkdir(codexDir, { recursive: true });

@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import {
+  createDirectoryExclusive,
+  isStorageSafetyError,
+  readStorageDirectory,
+  readStorageFile,
+  writeFileExclusive,
+} from "../storage/safe-storage.js";
 import {
   getLatestApprovedRequirementSet,
   readRequirementSet,
@@ -75,23 +81,21 @@ export function serializeJson(value) {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
-export async function writeTextExclusive(path, text) {
-  await writeFile(path, text, { encoding: "utf8", flag: "wx" });
+export async function writeTextExclusive(cwd, path, text) {
+  await writeFileExclusive(cwd, path, text);
 }
 
-export async function writeJsonExclusive(path, value) {
-  await writeTextExclusive(path, serializeJson(value));
+export async function writeJsonExclusive(cwd, path, value) {
+  await writeTextExclusive(cwd, path, serializeJson(value));
 }
 
 export async function createRunDirectory(cwd, runId) {
   if (!isValidRunId(runId)) {
     throw new VerificationError(`Invalid verification run ID: ${runId}`, "INVALID_RUN_ID");
   }
-  const base = verificationRunsDirectory(cwd);
-  await mkdir(base, { recursive: true });
   const directory = runDirectory(cwd, runId);
   try {
-    await mkdir(directory);
+    await createDirectoryExclusive(cwd, directory);
   } catch (error) {
     if (error.code === "EEXIST") {
       throw new VerificationError(
@@ -104,12 +108,15 @@ export async function createRunDirectory(cwd, runId) {
   return directory;
 }
 
-async function readJsonFile(path, notFoundMessage, invalidMessage) {
+async function readJsonFile(cwd, path, notFoundMessage, invalidMessage) {
   let text;
   try {
-    text = await readFile(path, "utf8");
+    text = await readStorageFile(cwd, path, { encoding: "utf8" });
   } catch (error) {
     if (error.code === "ENOENT") throw new VerificationError(notFoundMessage, "RUN_NOT_FOUND");
+    if (isStorageSafetyError(error)) {
+      throw new VerificationError(error.message, error.code);
+    }
     throw new VerificationError(`${invalidMessage}: ${error.message}`, "RUN_READ_FAILED");
   }
   try {
@@ -128,6 +135,7 @@ export async function readVerificationRun(cwd, runId) {
     throw new VerificationError(`Invalid verification run ID: ${runId}`, "INVALID_RUN_ID");
   }
   const { data } = await readJsonFile(
+    cwd,
     runFilePath(cwd, runId),
     `Verification run not found: ${runId}`,
     `Could not read verification run ${runId}`,
@@ -143,6 +151,7 @@ export async function readVerificationRun(cwd, runId) {
 
 export async function readRunPlan(cwd, runId) {
   return readJsonFile(
+    cwd,
     runPlanPath(cwd, runId),
     `Plan not found for verification run: ${runId}`,
     `Could not read the plan for verification run ${runId}`,
@@ -151,6 +160,7 @@ export async function readRunPlan(cwd, runId) {
 
 export async function readRunVerdicts(cwd, runId) {
   return readJsonFile(
+    cwd,
     runVerdictsPath(cwd, runId),
     `Verdicts not found for verification run: ${runId}. The run may not be completed.`,
     `Could not read verdicts for verification run ${runId}`,
@@ -161,9 +171,12 @@ export async function readRunContext(cwd, runId) {
   const path = runContextPath(cwd, runId);
   let text;
   try {
-    text = await readFile(path, "utf8");
+    text = await readStorageFile(cwd, path, { encoding: "utf8" });
   } catch (error) {
     if (error.code === "ENOENT") return null;
+    if (isStorageSafetyError(error)) {
+      throw new VerificationError(error.message, error.code);
+    }
     throw new VerificationError(
       `Could not read workspace context for verification run ${runId}: ${error.message}`,
       "RUN_CONTEXT_READ_FAILED",
@@ -186,13 +199,26 @@ export async function readRunContext(cwd, runId) {
 export async function listStoredRuns(cwd) {
   let entries;
   try {
-    entries = await readdir(verificationRunsDirectory(cwd), { withFileTypes: true });
+    entries = await readStorageDirectory(cwd, verificationRunsDirectory(cwd), {
+      withFileTypes: true,
+    });
   } catch (error) {
     if (error.code === "ENOENT") return { runs: [], unreadableRunIds: [] };
+    if (isStorageSafetyError(error)) {
+      throw new VerificationError(error.message, error.code);
+    }
     throw new VerificationError(
       `Could not read verification runs: ${error.message}`,
       "RUN_LIST_FAILED",
     );
+  }
+  for (const entry of entries) {
+    if (isValidRunId(entry.name) && entry.isSymbolicLink()) {
+      throw new VerificationError(
+        `Refusing to read storage through a symbolic link or junction: .agent-qa/verification-runs/${entry.name}.`,
+        "STORAGE_SYMLINK_BLOCKED",
+      );
+    }
   }
   const directoryNames = entries
     .filter((entry) => entry.isDirectory() && isValidRunId(entry.name))
@@ -202,7 +228,9 @@ export async function listStoredRuns(cwd) {
   const unreadableRunIds = [];
   for (const runId of directoryNames) {
     try {
-      const text = await readFile(runFilePath(cwd, runId), "utf8");
+      const text = await readStorageFile(cwd, runFilePath(cwd, runId), {
+        encoding: "utf8",
+      });
       const data = JSON.parse(text);
       if (
         data &&
@@ -215,7 +243,10 @@ export async function listStoredRuns(cwd) {
       } else {
         unreadableRunIds.push(runId);
       }
-    } catch {
+    } catch (error) {
+      if (isStorageSafetyError(error)) {
+        throw new VerificationError(error.message, error.code);
+      }
       unreadableRunIds.push(runId);
     }
   }
@@ -245,7 +276,7 @@ export async function loadApprovedRequirementSnapshot({ cwd, taskId }) {
       }
       if (latest && latest.status !== "approved") {
         throw new VerificationError(
-          `Requirement set v${latest.version} for task ${taskId} is a draft. Verification needs an approved requirement set. Run 'agent-qa requirements approve ${taskId}' first.`,
+          `Requirement set v${latest.version} for task ${taskId} is a draft. Verification needs an approved requirement set. Run 'veriqo requirements approve ${taskId}' first.`,
           "REQUIREMENT_SET_NOT_APPROVED",
         );
       }

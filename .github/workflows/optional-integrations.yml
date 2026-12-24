@@ -1,0 +1,80 @@
+name: Optional integrations
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_real_agents:
+        description: Run real-agent smoke tests with explicit selected agents
+        type: boolean
+        default: false
+      selected_agents:
+        description: Comma-separated automated agent IDs (claude-code, openai-codex, gemini-cli)
+        type: string
+        default: ""
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: optional-integrations-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  optional-browser:
+    name: Optional browser tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PLAYWRIGHT_VERSION: "1.66.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Record platform information
+        run: node scripts/platform-summary.mjs
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install pinned Playwright and Chromium
+        run: |
+          set -euo pipefail
+          npm install --no-save --no-package-lock --ignore-scripts --no-audit --no-fund "playwright@${PLAYWRIGHT_VERSION}"
+          ./node_modules/.bin/playwright install --with-deps chromium
+          git diff --exit-code -- package.json package-lock.json
+          test -z "$(git status --porcelain -- package.json package-lock.json)"
+
+      - name: Run optional browser tests
+        run: npm run test:browser
+
+  real-agents:
+    name: Optional real-agent tests
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.run_real_agents == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      AGENT_QA_REAL_AGENT_SMOKE: "1"
+      AGENT_QA_REAL_AGENT_SMOKE_AGENTS: ${{ github.event.inputs.selected_agents }}
+      AGENT_QA_REAL_SMOKE_CLAUDE_CODE_COMMAND: ${{ secrets.AGENT_QA_REAL_SMOKE_CLAUDE_CODE_COMMAND }}
+      AGENT_QA_REAL_SMOKE_OPENAI_CODEX_COMMAND: ${{ secrets.AGENT_QA_REAL_SMOKE_OPENAI_CODEX_COMMAND }}
+      AGENT_QA_REAL_SMOKE_GEMINI_CLI_COMMAND: ${{ secrets.AGENT_QA_REAL_SMOKE_GEMINI_CLI_COMMAND }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Record platform information
+        run: node scripts/platform-summary.mjs
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run real-agent smoke tests
+        run: npm run test:real-agents

@@ -817,7 +817,7 @@ test("verify browser map validates recipes, requires a base URL, and show prints
 
   const badUsage = execute(["verify", "browser"], cwd);
   assert.equal(badUsage.status, 1);
-  assert.match(badUsage.stderr, /Usage: agent-qa verify browser map/);
+  assert.match(badUsage.stderr, /Usage: veriqo verify browser map/);
   const missingRecipe = execute(
     ["verify", "browser", "map", runId, "REQ-BROWSER", "1", "missing-recipe.json"],
     cwd,
@@ -1645,8 +1645,8 @@ test("CLI parser and permission prompter support --allow-browser for individual 
   assert.equal(parsed.error, undefined);
   assert.deepEqual([...parsed.allowedTestCheckIds], ["CHK-001"]);
   assert.deepEqual([...parsed.allowedBrowserCheckIds].sort(), ["CHK-002", "CHK-003"]);
-  assert.match(parseRunArgs(["run-test", "--allow-browser"]).error, /Usage: agent-qa verify run/);
-  assert.match(parseRunArgs(["run-test", "--bogus"]).error, /Usage: agent-qa verify run/);
+  assert.match(parseRunArgs(["run-test", "--allow-browser"]).error, /Usage: veriqo verify run/);
+  assert.match(parseRunArgs(["run-test", "--bogus"]).error, /Usage: veriqo verify run/);
 
   let outputText = "";
   const prompter = createPermissionPrompter({

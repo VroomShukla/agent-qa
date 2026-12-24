@@ -1,4 +1,20 @@
+import { parseCommandArgs } from "../cli/args.js";
+import { COMMAND_ARGUMENT_SPECS } from "../cli/command-options.js";
+import { CliError, writeJson } from "../cli/errors.js";
+import {
+  integrationDoctorHelpText,
+  integrationInstallHelpText,
+  integrationRemoveHelpText,
+  integrationStatusHelpText,
+  integrationsListHelpText,
+  getUsage,
+} from "../cli/help.js";
 import { isPromptCaptureEnabled, readProjectConfig } from "../config.js";
+import {
+  collectIntegrationDoctorResult,
+  formatDoctorResult,
+  readConfigSafely,
+} from "./doctor.js";
 import { findIntegration, listIntegrations, resolveProjectIntegration } from "./index.js";
 
 function describeStatus(status) {
@@ -7,7 +23,9 @@ function describeStatus(status) {
     `Installed: ${status.installed ? "yes" : "no"}`,
   ];
   if (typeof status.working === "boolean") lines.push(`Working: ${status.working ? "yes" : "no"}`);
-  if (typeof status.current === "boolean") lines.push(`Hook runtime: ${status.current ? "current" : "outdated"}`);
+  if (typeof status.current === "boolean") {
+    lines.push(`Hook runtime: ${status.current ? "current" : "outdated"}`);
+  }
   if (status.activation) lines.push(`Activation: ${status.activation}`);
   if (typeof status.promptCaptureEnabled === "boolean") {
     lines.push(`Prompt capture: ${status.promptCaptureEnabled ? "enabled" : "disabled"}`);
@@ -20,23 +38,9 @@ function describeStatus(status) {
   return `${lines.join("\n")}\n`;
 }
 
-function parseTargetArgs(args, usage) {
-  let agentName = null;
-  let json = false;
-  for (const arg of args) {
-    if (arg === "--json") {
-      json = true;
-    } else if (arg === "--help" || arg === "-h") {
-      return { help: true, usage };
-    } else if (arg.startsWith("-")) {
-      return { error: `Unknown option: ${arg}`, usage };
-    } else if (agentName !== null) {
-      return { error: "Too many arguments.", usage };
-    } else {
-      agentName = arg;
-    }
-  }
-  return { agentName, json };
+function parseTargetArgs(args, key) {
+  const { options: optionSpec, ...parseOptions } = COMMAND_ARGUMENT_SPECS[key];
+  return parseCommandArgs(args, optionSpec, { usage: getUsage(key), ...parseOptions });
 }
 
 function enrichStatus(status, integration, config) {
@@ -67,18 +71,46 @@ function enrichStatus(status, integration, config) {
   };
 }
 
-async function readConfigSafely(cwd, { required = false } = {}) {
+async function requireConfig(cwd) {
   try {
-    return { config: await readProjectConfig(cwd), error: null };
+    return await readProjectConfig(cwd);
   } catch (error) {
-    if (required) return { config: null, error: error.message };
-    return { config: null, error: null };
+    throw new CliError(error.message, { code: "CONFIG_READ_FAILED", cause: error });
   }
 }
 
-export async function runListCommand({ output }) {
+async function resolveProjectIntegrationForCommand(cwd) {
+  try {
+    return await resolveProjectIntegration(cwd);
+  } catch (error) {
+    throw new CliError(error.message, { code: "CONFIG_READ_FAILED", cause: error });
+  }
+}
+
+export async function runListCommand({ args = [], output }) {
+  const { options: optionSpec, ...parseOptions } =
+    COMMAND_ARGUMENT_SPECS["integrations list"];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage("integrations list"),
+    ...parseOptions,
+  });
+  if (parsed.help) {
+    output.write(integrationsListHelpText);
+    return 0;
+  }
+  const entries = listIntegrations().map((adapter) => ({
+    id: adapter.id,
+    name: adapter.name,
+    implemented: Boolean(adapter.implemented),
+    description: adapter.description ?? "",
+    aliases: [...(adapter.aliases ?? [])],
+  }));
+  if (parsed.options.json) {
+    writeJson(output, { integrations: entries });
+    return 0;
+  }
   output.write("Available integrations:\n");
-  for (const adapter of listIntegrations()) {
+  for (const adapter of entries) {
     const state = adapter.implemented ? "implemented" : "not implemented yet";
     const description = adapter.description ? ` - ${adapter.description}` : "";
     output.write(`  ${adapter.id.padEnd(20)} ${adapter.name} (${state})${description}\n`);
@@ -87,59 +119,64 @@ export async function runListCommand({ output }) {
 }
 
 export async function runStatusCommand({ args = [], cwd = process.cwd(), output }) {
-  const parsed = parseTargetArgs(args, "Usage: agent-qa integrations status [agent] [--json]");
+  const parsed = parseTargetArgs(args, "integrations status");
   if (parsed.help) {
-    output.write(`${parsed.usage}\n`);
+    output.write(integrationStatusHelpText);
     return 0;
   }
-  if (parsed.error) {
-    output.write(`${parsed.error}\n${parsed.usage}\n`);
-    return 1;
-  }
+  const json = parsed.options.json === true;
+  const requestedAgent = parsed.positionals[0] ?? null;
 
-  if (parsed.agentName) {
-    const agentName = parsed.agentName;
-    const integration = findIntegration(agentName);
+  if (requestedAgent) {
+    const integration = findIntegration(requestedAgent);
     if (!integration) {
-      const message = `No dedicated integration exists for "${agentName}". Agent QA still works with custom or unknown agents.`;
-      if (parsed.json) {
-        output.write(`${JSON.stringify({ integration: null, agentName, message }, null, 2)}\n`);
+      const message = `No dedicated integration exists for "${requestedAgent}". Veriqo still works with custom or unknown agents.`;
+      if (json) {
+        writeJson(output, { integration: null, agentName: requestedAgent, message });
       } else {
         output.write(`${message}\n`);
       }
       return 0;
     }
-    const { config } = await readConfigSafely(cwd);
-    const status = await integration.status({ cwd, config, agentName });
+    const config = await requireConfig(cwd);
+    const status = await integration.status({ cwd, config, agentName: requestedAgent });
     const enriched = enrichStatus(status, integration, config);
-    output.write(parsed.json ? `${JSON.stringify(enriched, null, 2)}\n` : describeStatus(enriched));
+    if (json) writeJson(output, enriched);
+    else output.write(describeStatus(enriched));
     return 0;
   }
 
-  const project = await resolveProjectIntegration(cwd);
+  const project = await resolveProjectIntegrationForCommand(cwd);
   if (!project.config) {
-    output.write("Agent QA is not initialized in this project. Run 'agent-qa init' first.\n");
-    return 1;
+    throw new CliError("Veriqo is not initialized in this project. Run 'veriqo init' first.", {
+      code: "NOT_INITIALIZED",
+      hint: "Run 'veriqo init' or 'veriqo setup --agent <name>' first.",
+      usage: getUsage("integrations status"),
+    });
   }
   if (!project.agentName) {
-    output.write("No coding agent is saved in .agent-qa/config.json. Run 'agent-qa init' to choose one.\n");
+    const message = "No coding agent is saved in .agent-qa/config.json. Run 'veriqo init' to choose one.";
+    if (json) {
+      writeJson(output, {
+        integration: null,
+        agentName: null,
+        promptCaptureEnabled: isPromptCaptureEnabled(project.config),
+        message,
+      });
+    } else {
+      output.write(`${message}\n`);
+    }
     return 0;
   }
   if (!project.integration) {
-    const message = `No dedicated integration exists for "${project.agentName}". Agent QA still works with custom or unknown agents.`;
-    if (parsed.json) {
-      output.write(
-        `${JSON.stringify(
-          {
-            integration: null,
-            agentName: project.agentName,
-            promptCaptureEnabled: isPromptCaptureEnabled(project.config),
-            message,
-          },
-          null,
-          2,
-        )}\n`,
-      );
+    const message = `No dedicated integration exists for "${project.agentName}". Veriqo still works with custom or unknown agents.`;
+    if (json) {
+      writeJson(output, {
+        integration: null,
+        agentName: project.agentName,
+        promptCaptureEnabled: isPromptCaptureEnabled(project.config),
+        message,
+      });
     } else {
       output.write(`${message}\n`);
     }
@@ -147,206 +184,114 @@ export async function runStatusCommand({ args = [], cwd = process.cwd(), output 
   }
 
   const { integration } = project;
-  const status = await integration.status({ cwd, config: project.config, agentName: project.agentName });
+  const status = await integration.status({
+    cwd,
+    config: project.config,
+    agentName: project.agentName,
+  });
   const enriched = enrichStatus(status, integration, project.config);
-  output.write(parsed.json ? `${JSON.stringify(enriched, null, 2)}\n` : describeStatus(enriched));
+  if (json) writeJson(output, enriched);
+  else output.write(describeStatus(enriched));
   return 0;
 }
 
-function formatDoctorResult(result) {
-  const lines = [
-    `Integration health: ${result.integration ? `${result.integration.name} (${result.integration.id})` : result.agentName ?? "none"}`,
-    `Result: ${result.ok ? "OK" : "FAILED"}`,
-  ];
-  for (const check of result.checks) {
-    const label = check.ok ? "OK" : check.level === "warning" ? "WARN" : "FAIL";
-    lines.push(`${label}: ${check.message}`);
-  }
-  if (result.activation) lines.push(`Activation: ${result.activation}`);
-  if (result.trustNote) lines.push(`Trust: ${result.trustNote}`);
-  return `${lines.join("\n")}\n`;
-}
-
 export async function runDoctorCommand({ args = [], cwd = process.cwd(), output }) {
-  const parsed = parseTargetArgs(args, "Usage: agent-qa integrations doctor [agent] [--json]");
+  const parsed = parseTargetArgs(args, "integrations doctor");
   if (parsed.help) {
-    output.write(`${parsed.usage}\n`);
+    output.write(integrationDoctorHelpText);
     return 0;
   }
-  if (parsed.error) {
-    output.write(`${parsed.error}\n${parsed.usage}\n`);
-    return 1;
-  }
-
+  const json = parsed.options.json === true;
   const { config, error: configError } = await readConfigSafely(cwd, { required: true });
-  let integration = null;
-  let agentName = parsed.agentName;
-  let lookupError = null;
-
-  if (parsed.agentName) {
-    integration = findIntegration(parsed.agentName);
-    if (!integration) {
-      lookupError = `No dedicated integration exists for "${parsed.agentName}".`;
-    }
-  } else if (!config) {
-    lookupError = configError ?? "Agent QA is not initialized in this project. Run 'agent-qa setup' or 'agent-qa init' first.";
-  } else {
-    const selected = config.codingAgent?.id ?? config.codingAgent?.name ?? null;
-    if (!selected) {
-      lookupError = "No coding agent is saved in .agent-qa/config.json. Run 'agent-qa setup --agent <name>'.";
-    } else {
-      integration = findIntegration(selected);
-      agentName = config.codingAgent?.name ?? selected;
-      if (!integration) {
-        lookupError = `No dedicated integration exists for "${agentName}".`;
-      }
-    }
-  }
-
-  const checks = [];
-  const addCheck = (id, ok, level, message) => {
-    checks.push({ id, ok: Boolean(ok), level, message });
-  };
-
-  if (configError) {
-    addCheck("configuration", false, "error", configError);
-  } else if (!config) {
-    addCheck(
-      "configuration",
-      false,
-      "error",
-      "Agent QA is not initialized in this project. Run 'agent-qa setup --agent <name>' or 'agent-qa init' first.",
-    );
-  } else {
-    addCheck("configuration", true, "info", "Agent QA configuration was read.");
-  }
-
-  if (lookupError && !integration) {
-    addCheck("dedicated-integration", false, "error", lookupError);
-  }
-
-  let status = null;
-  if (integration) {
-    addCheck(
-      "dedicated-integration",
-      true,
-      "info",
-      `Found the ${integration.name} integration.`,
-    );
-    if (config) {
-      const configuredName = config.codingAgent?.name ?? config.codingAgent?.id ?? "unknown";
-      const configuredIntegration = findIntegration(config.codingAgent?.id ?? config.codingAgent?.name);
-      const matches = configuredIntegration?.id === integration.id;
-      addCheck(
-        "configured-agent",
-        matches,
-        "error",
-        matches
-          ? `Saved coding agent matches ${integration.name}.`
-          : `Saved coding agent is "${configuredName}", not ${integration.name}. Run 'agent-qa setup --agent ${integration.name}'.`,
-      );
-    }
-
-    status = await integration.status({ cwd, config, agentName: agentName ?? integration.name });
-    addCheck(
-      "hooks-registered",
-      status.installed === true,
-      "error",
-      status.installed === true
-        ? "Agent QA hooks are registered."
-        : status.message ?? "Agent QA hooks are not registered.",
-    );
-    addCheck(
-      "hook-runtime-current",
-      status.current === true,
-      "error",
-      status.current === true
-        ? "The installed hook script matches the bundled runtime."
-        : "The hook script is missing or older than the bundled runtime. Run 'agent-qa integrations install' to repair it.",
-    );
-    addCheck(
-      "self-test",
-      status.working === true,
-      "error",
-      status.working === true
-        ? "The installed hook script passed its self-test."
-        : "The installed hook script did not pass its self-test. Run 'agent-qa integrations install' to repair it.",
-    );
-    const captureEnabled = isPromptCaptureEnabled(config);
-    addCheck(
-      "prompt-capture",
-      captureEnabled,
-      captureEnabled ? "info" : "warning",
-      captureEnabled
-        ? "Prompt capture is enabled."
-        : "Prompt capture is disabled. Run 'agent-qa setup --enable-prompt-capture' or 'agent-qa tasks enable' to capture prompts.",
-    );
-  }
-
-  const result = {
-    ok: checks.every((check) => check.ok || check.level === "warning"),
-    agentName: agentName ?? null,
-    integration: integration ? { id: integration.id, name: integration.name } : null,
-    configuredAgent:
-      typeof config?.codingAgent?.name === "string"
-        ? config.codingAgent.name
-        : typeof config?.codingAgent?.id === "string"
-          ? config.codingAgent.id
-          : null,
-    promptCaptureEnabled: isPromptCaptureEnabled(config),
-    activation: status?.activation ?? integration?.activation ?? null,
-    trustNote: integration?.trustNote ?? null,
-    capabilities: status?.capabilities ?? integration?.capabilities ?? {},
-    checks,
-    status,
-  };
-
-  output.write(parsed.json ? `${JSON.stringify(result, null, 2)}\n` : formatDoctorResult(result));
+  const result = await collectIntegrationDoctorResult({
+    cwd,
+    requestedAgent: parsed.positionals[0] ?? null,
+    config,
+    configError,
+  });
+  if (json) writeJson(output, result);
+  else output.write(formatDoctorResult(result));
   return result.ok ? 0 : 1;
 }
 
-async function resolveCommandTarget({ args, cwd, usage, output }) {
-  if (args.length > 1) {
-    output.write(`Usage: ${usage}\n`);
-    return { code: 1 };
+async function resolveCommandTarget({ args, cwd, key, helpText }) {
+  const parsed = parseTargetArgs(args, key);
+  if (parsed.help) {
+    return { helpText };
   }
-
-  const agentName = args[0];
-  if (agentName) {
-    const integration = findIntegration(agentName);
+  const json = parsed.options.json === true;
+  const requestedAgent = parsed.positionals[0] ?? null;
+  if (requestedAgent) {
+    const integration = findIntegration(requestedAgent);
     if (!integration) {
-      output.write(`No dedicated integration exists for "${agentName}". Agent QA still works with custom or unknown agents.\n`);
-      return { code: 1 };
+      throw new CliError(
+        `No dedicated integration exists for "${requestedAgent}". Veriqo still works with custom or unknown agents.`,
+        { code: "INTEGRATION_NOT_FOUND", usage: getUsage(key) },
+      );
     }
-    return { integration, agentName, config: null };
+    return { integration, agentName: requestedAgent, config: null, json };
   }
 
-  const project = await resolveProjectIntegration(cwd);
+  const project = await resolveProjectIntegrationForCommand(cwd);
   if (!project.config) {
-    output.write("Agent QA is not initialized in this project. Run 'agent-qa init' first.\n");
-    return { code: 1 };
+    throw new CliError("Veriqo is not initialized in this project. Run 'veriqo init' first.", {
+      code: "NOT_INITIALIZED",
+      hint: "Run 'veriqo init' or 'veriqo setup --agent <name>' first.",
+      usage: getUsage(key),
+    });
   }
   if (!project.agentName) {
-    output.write("No coding agent is saved in .agent-qa/config.json. Run 'agent-qa init' to choose one.\n");
-    return { code: 1 };
+    throw new CliError(
+      "No coding agent is saved in .agent-qa/config.json. Run 'veriqo init' to choose one.",
+      { code: "AGENT_NOT_CONFIGURED", usage: getUsage(key) },
+    );
   }
   if (!project.integration) {
-    output.write(`No dedicated integration exists for "${project.agentName}". Agent QA still works with custom or unknown agents.\n`);
-    return { code: 1 };
+    throw new CliError(
+      `No dedicated integration exists for "${project.agentName}". Veriqo still works with custom or unknown agents.`,
+      { code: "INTEGRATION_NOT_FOUND", usage: getUsage(key) },
+    );
   }
-  return { integration: project.integration, agentName: project.agentName, config: project.config };
+  return {
+    integration: project.integration,
+    agentName: project.agentName,
+    config: project.config,
+    json,
+  };
 }
 
 export async function runInstallCommand({ args = [], cwd = process.cwd(), output }) {
-  const target = await resolveCommandTarget({ args, cwd, usage: "agent-qa integrations install [agent]", output });
-  if (target.code !== undefined) return target.code;
-
+  const target = await resolveCommandTarget({
+    args,
+    cwd,
+    key: "integrations install",
+    helpText: integrationInstallHelpText,
+  });
+  if (target.helpText) {
+    output.write(target.helpText);
+    return 0;
+  }
   if (!target.integration.implemented) {
-    output.write(`The ${target.integration.name} integration is not implemented yet.\n`);
-    return 1;
+    throw new CliError(`The ${target.integration.name} integration is not implemented yet.`, {
+      code: "INTEGRATION_NOT_IMPLEMENTED",
+      usage: getUsage("integrations install"),
+    });
   }
 
-  const result = await target.integration.install({ cwd, config: target.config, agentName: target.agentName });
+  const result = await target.integration.install({
+    cwd,
+    config: target.config,
+    agentName: target.agentName,
+  });
+  if (target.json) {
+    writeJson(output, {
+      ok: true,
+      agentName: target.agentName,
+      integration: { id: target.integration.id, name: target.integration.name },
+      ...(result ?? {}),
+    });
+    return 0;
+  }
   output.write(`Installed ${target.integration.name} integration.\n`);
   if (result?.settingsPath) output.write(`Settings: ${result.settingsPath}\n`);
   if (result?.hooksPath) output.write(`Hooks file: ${result.hooksPath}\n`);
@@ -358,15 +303,37 @@ export async function runInstallCommand({ args = [], cwd = process.cwd(), output
 }
 
 export async function runRemoveCommand({ args = [], cwd = process.cwd(), output }) {
-  const target = await resolveCommandTarget({ args, cwd, usage: "agent-qa integrations remove [agent]", output });
-  if (target.code !== undefined) return target.code;
-
+  const target = await resolveCommandTarget({
+    args,
+    cwd,
+    key: "integrations remove",
+    helpText: integrationRemoveHelpText,
+  });
+  if (target.helpText) {
+    output.write(target.helpText);
+    return 0;
+  }
   if (!target.integration.implemented) {
-    output.write(`The ${target.integration.name} integration is not implemented yet.\n`);
-    return 1;
+    throw new CliError(`The ${target.integration.name} integration is not implemented yet.`, {
+      code: "INTEGRATION_NOT_IMPLEMENTED",
+      usage: getUsage("integrations remove"),
+    });
   }
 
-  await target.integration.remove({ cwd, config: target.config, agentName: target.agentName });
+  await target.integration.remove({
+    cwd,
+    config: target.config,
+    agentName: target.agentName,
+  });
+  if (target.json) {
+    writeJson(output, {
+      ok: true,
+      removed: true,
+      agentName: target.agentName,
+      integration: { id: target.integration.id, name: target.integration.name },
+    });
+    return 0;
+  }
   output.write(`Removed ${target.integration.name} integration.\n`);
   return 0;
 }

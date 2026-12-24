@@ -364,7 +364,7 @@ test("inventory comparison handles incomplete scans, missing inventories, limits
   const noInventory = compareWorkspaceInventories(legacy, current);
   assert.equal(noInventory.status, "unavailable");
   assert.equal(noInventory.complete, false);
-  assert.ok(noInventory.reasons.some((reason) => /no file inventory|older Agent QA version/.test(reason)));
+  assert.ok(noInventory.reasons.some((reason) => /no file inventory|older Veriqo version/.test(reason)));
 
   const invalidInventory = { ...source, inventory: "not-an-array" };
   assert.equal(compareWorkspaceInventories(invalidInventory, current).status, "unavailable");
@@ -1088,7 +1088,7 @@ test("legacy runs without inventories or workspace context can still be reused s
     assert.deepEqual(newPlan.derivedFrom.workspaceChanges.modified, []);
     assert.deepEqual(newPlan.derivedFrom.workspaceChanges.removed, []);
     assert.ok(
-      newPlan.derivedFrom.workspaceChanges.reasons.some((reason) => /no file inventory|older Agent QA version/i.test(reason)),
+      newPlan.derivedFrom.workspaceChanges.reasons.some((reason) => /no file inventory|older Veriqo version/i.test(reason)),
     );
     assert.deepEqual(
       await directoryTree(join(cwd, ".agent-qa", "verification-runs", source.runId)),

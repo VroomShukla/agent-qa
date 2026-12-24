@@ -677,7 +677,7 @@ export const projectTestsMethod = {
               complete: false,
               result: "missing-prerequisite",
               message:
-                "The package script has pre/post lifecycle hooks. Agent QA will not run build or other hook scripts automatically.",
+                "The package script has pre/post lifecycle hooks. Veriqo will not run build or other hook scripts automatically.",
             }),
             result: "unsafe-lifecycle-hooks",
           }),

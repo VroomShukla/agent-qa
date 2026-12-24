@@ -1,12 +1,18 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import {
+  isStorageSafetyError,
+  readProjectFileSafe,
+  removeFileSafe,
+  writeFileAtomic,
+} from "../../storage/safe-storage.js";
 import { createAdapter } from "../adapter.js";
 import { createEvent, storeEvent } from "../events.js";
 import {
   HOOK_RUNTIME_VERSION,
   isRenderedHookScriptCurrent,
-  renderAgentHookScript,
   runHookSelfTest,
+  writeHookScriptIfChanged,
+  writeHookSettingsIfChanged,
 } from "../hook-runtime.js";
 
 const HOOK_KEY = "agent-qa";
@@ -61,10 +67,10 @@ function isAgentQaHandler(handler) {
   return isPlainObject(handler) && typeof handler.command === "string" && handler.command.includes(HOOK_SCRIPT_NAME);
 }
 
-async function loadHooksFile(path) {
+async function loadHooksFile(cwd, path) {
   let text;
   try {
-    text = await readFile(path, "utf8");
+    text = await readProjectFileSafe(cwd, path, { encoding: "utf8" });
   } catch (error) {
     if (error.code === "ENOENT") return { settings: {}, exists: false };
     throw error;
@@ -73,8 +79,8 @@ async function loadHooksFile(path) {
   let settings;
   try {
     settings = JSON.parse(text);
-  } catch (error) {
-    throw new Error(`Could not read ${path}: ${error.message}`);
+  } catch {
+    throw new Error(`Could not read ${path}: it is not valid JSON.`);
   }
   if (!isPlainObject(settings)) {
     throw new Error(`Could not read ${path}: it must contain a JSON object.`);
@@ -111,7 +117,7 @@ function newHandler() {
 async function install({ cwd }) {
   const hooksPath = hooksPathFor(cwd);
   const scriptPath = scriptPathFor(cwd);
-  const { settings } = await loadHooksFile(hooksPath);
+  const { settings } = await loadHooksFile(cwd, hooksPath);
   const entry = readAgentQaEntry(settings, hooksPath);
 
   for (const eventName of HOOK_EVENTS) {
@@ -119,11 +125,9 @@ async function install({ cwd }) {
     entry[eventName] = [...existing, newHandler()];
   }
 
-  const script = await renderAgentHookScript(HOOK_SPEC);
-  await mkdir(dirname(scriptPath), { recursive: true });
-  await writeFile(scriptPath, script, "utf8");
-  await mkdir(dirname(hooksPath), { recursive: true });
-  await writeFile(hooksPath, `${JSON.stringify({ ...settings, [HOOK_KEY]: entry }, null, 2)}\n`, "utf8");
+  const nextSettings = { ...settings, [HOOK_KEY]: entry };
+  await writeHookScriptIfChanged(cwd, scriptPath, HOOK_SPEC);
+  await writeHookSettingsIfChanged(cwd, hooksPath, settings, nextSettings);
 
   return { installed: true, hooksPath, scriptPath, events: HOOK_EVENTS, activation: ACTIVATION, note: TRUST_NOTE };
 }
@@ -131,7 +135,7 @@ async function install({ cwd }) {
 async function remove({ cwd }) {
   const hooksPath = hooksPathFor(cwd);
   const scriptPath = scriptPathFor(cwd);
-  const { settings, exists } = await loadHooksFile(hooksPath);
+  const { settings, exists } = await loadHooksFile(cwd, hooksPath);
 
   if (exists && settings[HOOK_KEY] !== undefined) {
     const entry = readAgentQaEntry(settings, hooksPath);
@@ -150,18 +154,18 @@ async function remove({ cwd }) {
     if (changed) {
       if (Object.keys(entry).length === 0) delete settings[HOOK_KEY];
       else settings[HOOK_KEY] = entry;
-      await writeFile(hooksPath, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
+      await writeFileAtomic(cwd, hooksPath, `${JSON.stringify(settings, null, 2)}\n`);
     }
   }
 
-  await rm(scriptPath, { force: true });
+  await removeFileSafe(cwd, scriptPath);
   return { removed: true, hooksPath, scriptPath };
 }
 
-async function selfTest(scriptPath, scriptText = null) {
+async function selfTest(cwd, scriptPath) {
   return runHookSelfTest({
+    projectRoot: cwd,
     scriptPath,
-    scriptText,
     relativeScriptPath: HOOK_SCRIPT_RELATIVE_PATH,
     agentId: "google-antigravity",
     expectedType: "agent.turn-end",
@@ -182,15 +186,17 @@ async function status({ cwd }) {
   let scriptExists = true;
   let scriptText = null;
   try {
-    scriptText = await readFile(scriptPath, "utf8");
-  } catch {
+    scriptText = await readProjectFileSafe(cwd, scriptPath, { encoding: "utf8" });
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
     scriptExists = false;
   }
 
   let settings;
   try {
-    ({ settings } = await loadHooksFile(hooksPath));
+    ({ settings } = await loadHooksFile(cwd, hooksPath));
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     return {
       id: "google-antigravity",
       name: "Google Antigravity",
@@ -207,22 +213,22 @@ async function status({ cwd }) {
   const configured = configuredEvents.length === HOOK_EVENTS.length;
   const installed = configured && scriptExists;
   const current = installed ? await isRenderedHookScriptCurrent(scriptText, HOOK_SPEC) : false;
-  const working = installed ? await selfTest(scriptPath, scriptText) : false;
+  const working = installed ? await selfTest(cwd, scriptPath) : false;
 
   let state = "not-installed";
-  let message = "Google Antigravity integration is not installed. Run 'agent-qa integrations install' to install it.";
+  let message = "Google Antigravity integration is not installed. Run 'veriqo integrations install' to install it.";
   if (installed && working && current) {
     state = "installed";
     message = `Antigravity hooks are registered and the hook script works. ${TRUST_NOTE}`;
   } else if (installed && !working) {
     state = "not-working";
-    message = "Antigravity hooks are registered but the hook script self-test failed. Run 'agent-qa integrations install' to repair it.";
+    message = "Antigravity hooks are registered but the hook script self-test failed. Run 'veriqo integrations install' to repair it.";
   } else if (installed && !current) {
     state = "outdated";
-    message = "Antigravity hooks are registered but the hook script is older than the bundled Agent QA runtime. Run 'agent-qa integrations install' to update it.";
+    message = "Antigravity hooks are registered but the hook script is older than the bundled Veriqo runtime. Run 'veriqo integrations install' to update it.";
   } else if (configuredEvents.length > 0 || scriptExists) {
     state = "partial";
-    message = "The Google Antigravity integration is incomplete. Run 'agent-qa integrations install' to repair it.";
+    message = "The Google Antigravity integration is incomplete. Run 'veriqo integrations install' to repair it.";
   }
 
   return {

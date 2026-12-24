@@ -39,7 +39,7 @@ export function checkProjectPathPolicy(normalizedPath) {
   const basename = lowerSegments.at(-1);
 
   if (lowerSegments.some((segment) => segment === ".agent-qa")) {
-    return blockedPolicy("protected-directory", "Agent QA private project data is not inspected.");
+    return blockedPolicy("protected-directory", "Veriqo private project data is not inspected.");
   }
   if (lowerSegments.some((segment) => segment === ".git")) {
     return blockedPolicy("protected-directory", "Git internal files are not inspected.");

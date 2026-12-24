@@ -18,6 +18,7 @@ import {
 const cliPath = fileURLToPath(new URL("../bin/agent-qa.js", import.meta.url));
 const taskId = "task-66666666-6666-4666-8666-666666666666";
 
+const browserRequired = process.env.AGENT_QA_REQUIRE_BROWSER === "1";
 let playwright = null;
 let skipReason = null;
 try {
@@ -31,6 +32,12 @@ try {
     ? "Playwright is not installed. Install it with npm install --save-dev playwright and npx playwright install chromium."
     : `Chromium is not available: ${message}`;
 }
+const browserSkip = playwright
+  ? false
+  : browserRequired
+    ? false
+    : skipReason;
+const requiredBrowserFailure = `Required browser mode is enabled but Playwright/Chromium is unavailable: ${skipReason}`;
 
 function execute(args, cwd) {
   return spawnSync(process.execPath, [cliPath, ...args], {
@@ -41,8 +48,9 @@ function execute(args, cwd) {
 
 test(
   "real Playwright browser check passes against a local fixture page",
-  { skip: playwright ? false : skipReason },
+  { skip: browserSkip },
   async (t) => {
+    assert.ok(playwright, requiredBrowserFailure);
     const cwd = await mkdtemp(join(os.tmpdir(), "agent-qa-browser-real-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
 
@@ -231,8 +239,9 @@ test(
 
 test(
   "real Playwright browser check passes with a managed development server and stops it",
-  { skip: playwright ? false : skipReason },
+  { skip: browserSkip },
   async (t) => {
+    assert.ok(playwright, requiredBrowserFailure);
     const cwd = await mkdtemp(join(os.tmpdir(), "agent-qa-browser-managed-real-"));
     t.after(() => rm(cwd, { recursive: true, force: true }));
 

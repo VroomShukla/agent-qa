@@ -477,7 +477,7 @@ test("manual tasks add works as a fallback and keeps manual follow-ups in one ta
 
   const missingShow = execute(["tasks", "show", "task-does-not-exist"], cwd);
   assert.equal(missingShow.status, 1);
-  assert.match(missingShow.stdout, /Task not found/);
+  assert.match(missingShow.stderr, /Task not found/);
   const unknown = execute(["tasks", "bogus"], cwd);
   assert.equal(unknown.status, 1);
   assert.match(unknown.stderr, /Unknown tasks command or option/);
@@ -487,11 +487,11 @@ test("tasks commands require an initialized project", async (t) => {
   const cwd = await tempProject(t);
   const status = execute(["tasks", "status"], cwd);
   assert.equal(status.status, 1);
-  assert.match(status.stdout, /not initialized/i);
+  assert.match(status.stderr, /not initialized/i);
 
   const enable = execute(["tasks", "enable"], cwd);
   assert.equal(enable.status, 1);
-  assert.match(enable.stdout, /not initialized/i);
+  assert.match(enable.stderr, /not initialized/i);
 });
 
 test("task and event data are ignored by git", async () => {

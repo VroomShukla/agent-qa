@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Demo Login</title>
+    <link rel="stylesheet" href="/styles.css">
+    <script src="/login.js" defer></script>
+  </head>
+  <body>
+    <main class="card">
+      <h1>Sign in to your account</h1>
+      <p class="intro">Use this demo form to try local browser verification.</p>
+      <form id="login-form" novalidate>
+        <label for="email">Email address</label>
+        <input id="email" name="email" type="email" autocomplete="username" required>
+
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+
+        <div class="row">
+          <input id="remember" name="remember" type="checkbox">
+          <label for="remember">Remember me</label>
+        </div>
+
+        <button type="submit">Sign in</button>
+      </form>
+      <p id="status" role="status" aria-live="polite"></p>
+      <p><a href="/forgot-password">Forgot password?</a></p>
+    </main>
+  </body>
+</html>

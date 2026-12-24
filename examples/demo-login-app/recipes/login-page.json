@@ -1,0 +1,10 @@
+{
+  "steps": [
+    { "action": "goto", "path": "/" },
+    {
+      "action": "expect-visible",
+      "locator": { "role": "heading", "name": "Sign in to your account" }
+    },
+    { "action": "expect-url", "path": "/" }
+  ]
+}

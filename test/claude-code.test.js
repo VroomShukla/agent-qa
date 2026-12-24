@@ -102,7 +102,7 @@ test("Claude Code install refuses to overwrite invalid settings", async (t) => {
   assert.equal(await readFile(join(claudeDir, "settings.json"), "utf8"), "not json\n");
 });
 
-test("Claude Code remove deletes only Agent QA hooks and script", async (t) => {
+test("Claude Code remove deletes only Veriqo hooks and script", async (t) => {
   const cwd = await tempProject(t);
   const claudeDir = join(cwd, ".claude");
   await mkdir(claudeDir, { recursive: true });

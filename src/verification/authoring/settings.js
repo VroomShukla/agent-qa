@@ -1,3 +1,4 @@
+import { validateHttpEndpoint } from "../../cli/endpoints.js";
 import { getProvider, listProviders } from "../../requirements/providers/index.js";
 import { VerificationError } from "../errors.js";
 
@@ -6,28 +7,7 @@ export const AUTHORING_CONFIG_KEY = "verificationAuthoring";
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
 export function validateAuthoringEndpoint(endpoint) {
-  let url;
-  try {
-    url = new URL(endpoint);
-  } catch {
-    return { error: `Invalid endpoint URL: ${endpoint}` };
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return { error: "Endpoint URL must start with http:// or https://." };
-  }
-  if (url.username || url.password) {
-    return {
-      error:
-        "Do not put credentials in the endpoint URL. Credentials are not stored in project configuration.",
-    };
-  }
-  if (url.search || url.hash) {
-    return {
-      error:
-        "Endpoint URL must not include a query string or fragment. Credentials are not stored in project configuration.",
-    };
-  }
-  return { url };
+  return validateHttpEndpoint(endpoint);
 }
 
 export function isLocalAuthoringEndpoint(endpoint) {
@@ -51,14 +31,14 @@ export function apiKeyStatusLine(provider, env = process.env) {
   const isSet = typeof value === "string" && value.trim().length > 0;
   return isSet
     ? `API key: ${envName} is set.`
-    : `API key: ${envName} is not set. Set it in your environment before you run 'agent-qa verify propose'.`;
+    : `API key: ${envName} is not set. Set it in your environment before you run 'veriqo verify propose'.`;
 }
 
 export function resolveAuthoringSettings(config, { providerOverride = null } = {}) {
   const raw = config?.[AUTHORING_CONFIG_KEY];
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new VerificationError(
-      "Verification authoring is not configured. Run 'agent-qa verify author configure --provider ollama --model <model>' or 'agent-qa verify author configure --provider gemini --model <model>' first.",
+      "Verification authoring is not configured. Run 'veriqo verify author configure --provider ollama --model <model>' or 'veriqo verify author configure --provider gemini --model <model>' first.",
       "PROVIDER_NOT_CONFIGURED",
     );
   }
@@ -66,7 +46,7 @@ export function resolveAuthoringSettings(config, { providerOverride = null } = {
   const model = typeof raw.model === "string" ? raw.model.trim() : "";
   if (!providerId || !model) {
     throw new VerificationError(
-      "Verification authoring needs a provider and a model. Run 'agent-qa verify author configure --provider <provider> --model <model>' first.",
+      "Verification authoring needs a provider and a model. Run 'veriqo verify author configure --provider <provider> --model <model>' first.",
       "PROVIDER_NOT_CONFIGURED",
     );
   }

@@ -1,12 +1,13 @@
-import { readProjectConfig, writeProjectConfig } from "../../config.js";
-import { RequirementsError } from "../../requirements/errors.js";
-import { getProvider, listProviders } from "../../requirements/providers/index.js";
+import { isHelpArg, parseCommandArgs } from "../../cli/args.js";
+import { COMMAND_ARGUMENT_SPECS } from "../../cli/command-options.js";
 import {
-  DEFAULT_GEMINI_ENDPOINT,
-  DEFAULT_GEMINI_MODEL,
-  GEMINI_API_KEY_ENV,
-} from "../../requirements/providers/gemini.js";
-import { DEFAULT_OLLAMA_ENDPOINT } from "../../requirements/providers/ollama.js";
+  redactEndpointFields,
+  safeEndpointDisplay,
+} from "../../cli/endpoints.js";
+import { CliError, writeJson } from "../../cli/errors.js";
+import { getHelpText, getUsage } from "../../cli/help.js";
+import { readProjectConfig, writeProjectConfig } from "../../config.js";
+import { getProvider, listProviders } from "../../requirements/providers/index.js";
 import { describeBrowserStep, extractSyntheticData } from "../browser/recipe.js";
 import { VERIFICATION_METHODS } from "../constants.js";
 import { VerificationError } from "../errors.js";
@@ -26,55 +27,22 @@ import {
   validateAuthoringEndpoint,
 } from "./settings.js";
 
-export const authoringHelpText = `Usage: agent-qa verify <command>
+export const authoringHelpText = getHelpText("verify");
 
-Verification authoring commands:
-  author configure [--provider <name>] [--model <model>] [--endpoint <url>]
-                     Configure the AI provider and model for verification authoring
-  propose <run-id> [--include <path> ...] [--preview] [--allow-cloud]
-                     Draft reviewable verification proposals for a planned run.
-                     Use --include to add safe project files to the context.
-                     Use --preview to show the context without calling a provider.
-                     Cloud providers need --allow-cloud before context is sent.
-  proposals <run-id> [--json]
-                     List proposals, statuses, and history for a run
-  proposal show <run-id> <proposal-id> [--json]
-                     Inspect one proposal, its proposed check, and its history
-  proposal accept <run-id> <proposal-id>
-                     Revalidate and accept one pending proposal into plan.json
-  proposal reject <run-id> <proposal-id> --reason <text>
-                     Reject one pending proposal and record the reason
-  coverage <run-id> [--json]
-                     Report executable criteria, proposals, manual review, and coverage gaps
+const PROPOSE_KEY = "verify propose";
+const PROPOSALS_KEY = "verify proposals";
+const PROPOSAL_SHOW_KEY = "verify proposal show";
+const PROPOSAL_ACCEPT_KEY = "verify proposal accept";
+const PROPOSAL_REJECT_KEY = "verify proposal reject";
+const COVERAGE_KEY = "verify coverage";
+const AUTHOR_CONFIGURE_KEY = "verify author configure";
 
-Authoring configure usage:
-  agent-qa verify author configure [--provider <name>] [--model <model>] [--endpoint <url>]
-
-Provider setup:
-  ollama   Local Ollama server. Default endpoint: ${DEFAULT_OLLAMA_ENDPOINT}
-           Example: agent-qa verify author configure --provider ollama --model qwen2.5-coder:7b
-
-  gemini   Google Gemini API. Default model: ${DEFAULT_GEMINI_MODEL}
-           Default endpoint: ${DEFAULT_GEMINI_ENDPOINT}
-           API key: read from the ${GEMINI_API_KEY_ENV} environment variable.
-           Never put the API key in project configuration or in a command option.
-
-Proposals are untrusted drafts until a person accepts them. Pending, rejected, and stale
-proposals never run and never affect verdicts or task completion.
-`;
-
-const AUTHOR_USAGE =
-  "Usage: agent-qa verify author configure [--provider <name>] [--model <model>] [--endpoint <url>]\n";
-const PROPOSE_USAGE =
-  "Usage: agent-qa verify propose <run-id> [--include <path> ...] [--preview] [--allow-cloud]\n";
-const PROPOSALS_USAGE = "Usage: agent-qa verify proposals <run-id> [--json]\n";
-const PROPOSAL_SHOW_USAGE =
-  "Usage: agent-qa verify proposal show <run-id> <proposal-id> [--json]\n";
-const PROPOSAL_ACCEPT_USAGE =
-  "Usage: agent-qa verify proposal accept <run-id> <proposal-id>\n";
-const PROPOSAL_REJECT_USAGE =
-  "Usage: agent-qa verify proposal reject <run-id> <proposal-id> --reason <text>\n";
-const COVERAGE_USAGE = "Usage: agent-qa verify coverage <run-id> [--json]\n";
+function apiKeyJson(provider) {
+  const envName = provider?.apiKeyEnvVar;
+  if (!provider?.requiresApiKey || !envName) return null;
+  const value = process.env?.[envName];
+  return { envVar: envName, set: typeof value === "string" && value.trim().length > 0 };
+}
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -89,58 +57,28 @@ async function loadProjectConfig(cwd) {
   }
   if (!config) {
     throw new VerificationError(
-      "Agent QA is not initialized in this project. Run 'agent-qa init' first.",
+      "Veriqo is not initialized in this project. Run 'veriqo init' first.",
       "NOT_INITIALIZED",
     );
   }
   return config;
 }
 
-function parseConfigureArgs(args) {
-  const options = {};
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === "--provider" || arg === "--model" || arg === "--endpoint") {
-      const value = args[index + 1];
-      if (value === undefined || value === "") {
-        throw new VerificationError(`Missing value for ${arg}.`, "INVALID_OPTION");
-      }
-      options[arg.slice(2)] = value;
-      index += 1;
-    } else if (
-      arg.startsWith("--provider=") ||
-      arg.startsWith("--model=") ||
-      arg.startsWith("--endpoint=")
-    ) {
-      const equals = arg.indexOf("=");
-      const key = arg.slice(2, equals);
-      const value = arg.slice(equals + 1);
-      if (!value) {
-        throw new VerificationError(`Missing value for --${key}.`, "INVALID_OPTION");
-      }
-      options[key] = value;
-    } else if (arg.startsWith("--")) {
-      const credentialHint = /key|token|secret|password/i.test(arg)
-        ? " Credentials are not stored in project configuration."
-        : "";
-      throw new VerificationError(
-        `Unknown configure option: ${arg}.${credentialHint}`,
-        "INVALID_OPTION",
-      );
-    } else {
-      throw new VerificationError(`Unexpected argument: ${arg}.`, "INVALID_OPTION");
-    }
-  }
-  return options;
-}
-
 async function runAuthorConfigureCommand({ args, cwd, output }) {
-  if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
-    output.write(authoringHelpText);
+  const { options: optionSpec, ...parseOptions } =
+    COMMAND_ARGUMENT_SPECS[AUTHOR_CONFIGURE_KEY];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage(AUTHOR_CONFIGURE_KEY),
+    unknownOptionPrefix: "Unknown configure option",
+    ...parseOptions,
+  });
+  if (parsed.help) {
+    output.write(getHelpText(AUTHOR_CONFIGURE_KEY));
     return 0;
   }
+  const json = parsed.options.json === true;
+  const { json: _json, ...options } = parsed.options;
   const config = await loadProjectConfig(cwd);
-  const options = parseConfigureArgs(args);
   const current = isPlainObject(config[AUTHORING_CONFIG_KEY])
     ? config[AUTHORING_CONFIG_KEY]
     : {};
@@ -163,7 +101,18 @@ async function runAuthorConfigureCommand({ args, cwd, output }) {
     const endpoint =
       typeof providerConfig.endpoint === "string" && providerConfig.endpoint.trim()
         ? providerConfig.endpoint
-        : provider?.defaultEndpoint ?? "not set";
+        : provider?.defaultEndpoint ?? null;
+    const safeEndpoint = endpoint === null ? null : safeEndpointDisplay(endpoint);
+    if (json) {
+      writeJson(output, {
+        configured: Boolean(provider && typeof current.model === "string" && current.model),
+        provider: { id: provider?.id ?? null, name: provider?.name ?? null },
+        model: typeof current.model === "string" && current.model ? current.model : null,
+        endpoint: safeEndpoint ?? null,
+        apiKey: apiKeyJson(provider),
+      });
+      return 0;
+    }
     output.write("Verification authoring configuration:\n");
     output.write(
       `Provider: ${
@@ -173,11 +122,11 @@ async function runAuthorConfigureCommand({ args, cwd, output }) {
     output.write(
       `Model: ${typeof current.model === "string" && current.model ? current.model : "not configured"}\n`,
     );
-    output.write(`Endpoint: ${endpoint}\n`);
+    output.write(`Endpoint: ${safeEndpoint ?? "not set"}\n`);
     const keyLine = apiKeyStatusLine(provider);
     if (keyLine) output.write(`${keyLine}\n`);
     output.write(
-      "To change it, run 'agent-qa verify author configure --provider ollama --model <model>' or 'agent-qa verify author configure --provider gemini --model <model>'.\n",
+      "To change it, run 'veriqo verify author configure --provider ollama --model <model>' or 'veriqo verify author configure --provider gemini --model <model>'.\n",
     );
     return 0;
   }
@@ -215,7 +164,7 @@ async function runAuthorConfigureCommand({ args, cwd, output }) {
           : "";
   if (!model) {
     throw new VerificationError(
-      `A model is required. Use --model <model>.\n${AUTHOR_USAGE.trimEnd()}`,
+      "A model is required. Use --model <model>.",
       "MODEL_REQUIRED",
     );
   }
@@ -261,17 +210,7 @@ async function runAuthorConfigureCommand({ args, cwd, output }) {
   };
   await writeProjectConfig(cwd, config);
 
-  output.write("Verification authoring configured.\n");
-  output.write(`Provider: ${provider.name} (${providerId})\n`);
-  output.write(`Model: ${model}\n`);
-  if (endpoint !== undefined) output.write(`Endpoint: ${endpoint}\n`);
-  const keyLine = apiKeyStatusLine(provider);
-  if (keyLine) output.write(`${keyLine}\n`);
-  if (provider.requiresApiKey) {
-    output.write(
-      `Note: Approved requirements, test catalog metadata, and included project files will be sent to the ${provider.name} API when you run 'agent-qa verify propose'. The API key is not stored in project configuration.\n`,
-    );
-  }
+  let warning = null;
   if (endpoint !== undefined) {
     const host = new URL(endpoint).hostname;
     const localHosts = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
@@ -281,47 +220,54 @@ async function runAuthorConfigureCommand({ args, cwd, output }) {
           ? new URL(provider.defaultEndpoint).hostname
           : null;
       if (defaultHost && host !== defaultHost) {
-        output.write(
-          `Warning: this endpoint is not the ${provider.name} address. Project context will be sent to this server.\n`,
-        );
+        warning = `this endpoint is not the ${provider.name} address. Project context will be sent to this server.`;
       }
     } else if (!localHosts.has(host)) {
-      output.write(
-        "Warning: this endpoint is not a local address. Project context will be sent to this server.\n",
-      );
+      warning = "this endpoint is not a local address. Project context will be sent to this server.";
     }
   }
+  const keyLine = apiKeyStatusLine(provider);
+  const safeEndpoint = endpoint === undefined ? null : safeEndpointDisplay(endpoint);
+  if (json) {
+    writeJson(output, {
+      ok: true,
+      configured: true,
+      provider: { id: providerId, name: provider.name },
+      model,
+      endpoint: safeEndpoint,
+      apiKey: apiKeyJson(provider),
+      warning,
+    });
+    return 0;
+  }
+  output.write("Verification authoring configured.\n");
+  output.write(`Provider: ${provider.name} (${providerId})\n`);
+  output.write(`Model: ${model}\n`);
+  if (safeEndpoint !== null) output.write(`Endpoint: ${safeEndpoint}\n`);
+  if (keyLine) output.write(`${keyLine}\n`);
+  if (provider.requiresApiKey) {
+    output.write(
+      `Note: Approved requirements, test catalog metadata, and included project files will be sent to the ${provider.name} API when you run 'veriqo verify propose'. The API key is not stored in project configuration.\n`,
+    );
+  }
+  if (warning) output.write(`Warning: ${warning}\n`);
   return 0;
 }
 
 function parseProposeArgs(args) {
-  if (args.length === 0 || args[0].startsWith("--")) {
-    return { error: PROPOSE_USAGE };
-  }
-  const runId = args[0];
-  const includeFiles = [];
-  let preview = false;
-  let allowCloud = false;
-  for (let index = 1; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === "--include") {
-      const value = args[index + 1];
-      if (!value || value.startsWith("--")) {
-        return { error: "Usage: --include needs a project-relative file path.\n" };
-      }
-      includeFiles.push(value);
-      index += 1;
-    } else if (arg === "--preview") {
-      preview = true;
-    } else if (arg === "--allow-cloud") {
-      allowCloud = true;
-    } else if (arg === "--help" || arg === "-h") {
-      return { help: true };
-    } else {
-      return { error: PROPOSE_USAGE };
-    }
-  }
-  return { runId, includeFiles, preview, allowCloud };
+  const { options: optionSpec, ...parseOptions } = COMMAND_ARGUMENT_SPECS[PROPOSE_KEY];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage(PROPOSE_KEY),
+    ...parseOptions,
+  });
+  if (parsed.help) return { help: true };
+  return {
+    runId: parsed.positionals[0],
+    includeFiles: parsed.options.include ?? [],
+    preview: parsed.options.preview === true,
+    allowCloud: parsed.options.allowCloud === true,
+    json: parsed.options.json === true,
+  };
 }
 
 function printContextPreview(output, prepared) {
@@ -337,7 +283,7 @@ function printContextPreview(output, prepared) {
     `  Context SHA-256: ${prepared.contextResult.hash}`,
     `  Provider: ${prepared.selected.provider.name} (${prepared.selected.provider.id}), model: ${prepared.selected.settings.model}`,
     ...(prepared.selected.settings.endpoint
-      ? [`  Endpoint: ${prepared.selected.settings.endpoint}`]
+      ? [`  Endpoint: ${safeEndpointDisplay(prepared.selected.settings.endpoint)}`]
       : []),
     `  Requirements: ${prepared.snapshot.requirements.length}; test candidates: ${(prepared.plan.testCatalog ?? []).length}`,
     `  Included files: ${included.length === 0 ? "none" : included.join(", ")}`,
@@ -371,40 +317,85 @@ function describeProposalCheck(proposal, plan) {
   return String(proposal.method ?? "unknown");
 }
 
-async function runProposeCommand({ args, cwd, output }) {
+function contextJson(prepared) {
+  const meta = prepared.contextResult.metadata;
+  return {
+    hash: prepared.contextResult.hash,
+    chars: meta.chars,
+    truncated: meta.truncated === true,
+    redacted: meta.redacted === true,
+    includedFiles: meta.includedFiles,
+  };
+}
+
+function providerJson(prepared) {
+  return {
+    id: prepared.selected.provider.id,
+    name: prepared.selected.provider.name,
+    model: prepared.selected.settings.model,
+    ...(prepared.selected.settings.endpoint
+      ? { endpoint: safeEndpointDisplay(prepared.selected.settings.endpoint) }
+      : {}),
+  };
+}
+
+async function runProposeCommand({ args, cwd, output, errorOutput }) {
+  const errors = errorOutput ?? output;
   const parsed = parseProposeArgs(args);
   if (parsed.help) {
-    output.write(authoringHelpText);
+    output.write(getHelpText(PROPOSE_KEY));
     return 0;
-  }
-  if (parsed.error) {
-    throw new VerificationError(parsed.error.trim(), "INVALID_ARGUMENTS");
   }
   const prepared = await prepareProposalContext({
     cwd,
     runId: parsed.runId,
     includeFiles: parsed.includeFiles,
   });
-  printContextPreview(output, prepared);
-  if (prepared.cloudWarning) output.write(`${prepared.cloudWarning}\n`);
+  const progress = parsed.json ? errors : output;
+  printContextPreview(progress, prepared);
+  if (prepared.cloudWarning) progress.write(`${prepared.cloudWarning}\n`);
   if (parsed.preview) {
+    if (parsed.json) {
+      writeJson(output, {
+        runId: parsed.runId,
+        preview: true,
+        provider: providerJson(prepared),
+        context: contextJson(prepared),
+        requirements: prepared.snapshot.requirements.length,
+        testCandidates: (prepared.plan.testCatalog ?? []).length,
+        cloud: prepared.cloud,
+        cloudWarning: prepared.cloudWarning,
+      });
+      return 0;
+    }
     output.write(
       "Preview only. No provider request was sent and no proposal file was written.\n",
     );
     return 0;
   }
   if (prepared.cloud && !parsed.allowCloud) {
-    output.write(
-      `The provider was not called and no proposals were saved.\nReview the context preview, then rerun 'agent-qa verify propose ${parsed.runId}${
-        parsed.includeFiles.length > 0
-          ? ` ${parsed.includeFiles.map((file) => `--include ${file}`).join(" ")}`
-          : ""
-      } --allow-cloud' to send this context to ${prepared.selected.provider.name}.\n`,
-    );
+    const message = `The provider was not called and no proposals were saved. Review the context preview, then rerun 'veriqo verify propose ${parsed.runId}${
+      parsed.includeFiles.length > 0
+        ? ` ${parsed.includeFiles.map((file) => `--include ${file}`).join(" ")}`
+        : ""
+    } --allow-cloud' to send this context to ${prepared.selected.provider.name}.`;
+    if (parsed.json) {
+      writeJson(output, {
+        runId: parsed.runId,
+        preview: false,
+        consentRequired: true,
+        provider: providerJson(prepared),
+        context: contextJson(prepared),
+        cloudWarning: prepared.cloudWarning,
+        message,
+      });
+      return 1;
+    }
+    output.write(`${message}\n`);
     return 1;
   }
   if (prepared.cloud && parsed.allowCloud) {
-    output.write(
+    progress.write(
       `Sending project context to ${prepared.selected.provider.name} because --allow-cloud was given.\n`,
     );
   }
@@ -413,6 +404,25 @@ async function runProposeCommand({ args, cwd, output }) {
     runId: parsed.runId,
     prepared,
   });
+  const pending = generated.doc.proposals.filter(
+    (proposal) => proposal.status === PROPOSAL_STATUS.PENDING,
+  );
+  if (parsed.json) {
+    writeJson(output, {
+      runId: parsed.runId,
+      total: generated.total,
+      pending: generated.added,
+      rejected: generated.rejected,
+      context: contextJson(prepared),
+      provider: providerJson(prepared),
+      requirements: prepared.snapshot.requirements.length,
+      testCandidates: (prepared.plan.testCatalog ?? []).length,
+      proposalsPath: generated.path,
+      pendingProposalIds: pending.map((proposal) => proposal.id),
+      document: redactEndpointFields(generated.doc),
+    });
+    return 0;
+  }
   const lines = [
     `Verification proposals generated for run ${parsed.runId}.`,
     `Model proposals: ${generated.total}; pending: ${generated.added}; rejected by validator: ${generated.rejected}`,
@@ -420,9 +430,6 @@ async function runProposeCommand({ args, cwd, output }) {
     `Requirements: ${prepared.snapshot.requirements.length}; test candidates: ${(prepared.plan.testCatalog ?? []).length}`,
     `Proposals file: ${generated.path}`,
   ];
-  const pending = generated.doc.proposals.filter(
-    (proposal) => proposal.status === PROPOSAL_STATUS.PENDING,
-  );
   if (pending.length > 0) {
     lines.push("Pending proposals:");
     for (const proposal of pending) {
@@ -432,32 +439,23 @@ async function runProposeCommand({ args, cwd, output }) {
     }
   }
   lines.push(
-    `Review proposals with 'agent-qa verify proposals ${parsed.runId}'.`,
-    `Inspect one with 'agent-qa verify proposal show ${parsed.runId} <proposal-id>'.`,
-    `Accept one with 'agent-qa verify proposal accept ${parsed.runId} <proposal-id>', or reject it with 'agent-qa verify proposal reject ${parsed.runId} <proposal-id> --reason "<text>"'.`,
+    `Review proposals with 'veriqo verify proposals ${parsed.runId}'.`,
+    `Inspect one with 'veriqo verify proposal show ${parsed.runId} <proposal-id>'.`,
+    `Accept one with 'veriqo verify proposal accept ${parsed.runId} <proposal-id>', or reject it with 'veriqo verify proposal reject ${parsed.runId} <proposal-id> --reason "<text>"'.`,
     "Pending proposals are not in plan.json. Only accepted proposals become executable checks.",
   );
   output.write(`${lines.join("\n")}\n`);
   return 0;
 }
 
-function parseListJsonArgs(args, usage) {
-  let runId = null;
-  let json = false;
-  for (const arg of args) {
-    if (arg === "--json") {
-      if (json) return { error: usage };
-      json = true;
-    } else if (arg.startsWith("--")) {
-      return { error: usage };
-    } else if (runId === null) {
-      runId = arg;
-    } else {
-      return { error: usage };
-    }
-  }
-  if (!runId) return { error: usage };
-  return { runId, json };
+function parseListJsonArgs(args, key) {
+  const { options: optionSpec, ...parseOptions } = COMMAND_ARGUMENT_SPECS[key];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage(key),
+    ...parseOptions,
+  });
+  if (parsed.help) return { help: true };
+  return { runId: parsed.positionals[0], json: parsed.options.json === true };
 }
 
 function formatProposalHistoryEntry(entry) {
@@ -467,12 +465,11 @@ function formatProposalHistoryEntry(entry) {
 }
 
 async function runProposalsCommand({ args, cwd, output }) {
-  if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
-    output.write(authoringHelpText);
+  const parsed = parseListJsonArgs(args, PROPOSALS_KEY);
+  if (parsed.help) {
+    output.write(getHelpText(PROPOSALS_KEY));
     return 0;
   }
-  const parsed = parseListJsonArgs(args, PROPOSALS_USAGE);
-  if (parsed.error) throw new VerificationError(parsed.error.trim(), "INVALID_ARGUMENTS");
   const state = await loadRunAuthoringState({ cwd, runId: parsed.runId });
   const loaded = await readProposalDocument({
     cwd,
@@ -484,7 +481,7 @@ async function runProposalsCommand({ args, cwd, output }) {
   });
   const doc = loaded.doc;
   if (parsed.json) {
-    output.write(`${JSON.stringify(doc, null, 2)}\n`);
+    output.write(`${JSON.stringify(redactEndpointFields(doc), null, 2)}\n`);
     return 0;
   }
   const counts = {
@@ -512,7 +509,7 @@ async function runProposalsCommand({ args, cwd, output }) {
   ];
   if (doc.proposals.length === 0) {
     lines.push(
-      `No proposals have been generated for this run. Run 'agent-qa verify propose ${parsed.runId}'.`,
+      `No proposals have been generated for this run. Run 'veriqo verify propose ${parsed.runId}'.`,
     );
   } else {
     for (const proposal of doc.proposals) {
@@ -550,29 +547,27 @@ async function runProposalsCommand({ args, cwd, output }) {
   return 0;
 }
 
-function parseShowArgs(args, usage) {
-  if (args.length < 2) return { error: usage };
-  const [runId, proposalId, ...options] = args;
-  let json = false;
-  for (const option of options) {
-    if (option === "--json") {
-      if (json) return { error: usage };
-      json = true;
-    } else {
-      return { error: usage };
-    }
-  }
-  if (runId.startsWith("--") || proposalId.startsWith("--")) return { error: usage };
-  return { runId, proposalId, json };
+function parseShowArgs(args) {
+  const { options: optionSpec, ...parseOptions } =
+    COMMAND_ARGUMENT_SPECS[PROPOSAL_SHOW_KEY];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage(PROPOSAL_SHOW_KEY),
+    ...parseOptions,
+  });
+  if (parsed.help) return { help: true };
+  return {
+    runId: parsed.positionals[0],
+    proposalId: parsed.positionals[1],
+    json: parsed.options.json === true,
+  };
 }
 
 async function runProposalShowCommand({ args, cwd, output }) {
-  if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
-    output.write(authoringHelpText);
+  const parsed = parseShowArgs(args);
+  if (parsed.help) {
+    output.write(getHelpText(PROPOSAL_SHOW_KEY));
     return 0;
   }
-  const parsed = parseShowArgs(args, PROPOSAL_SHOW_USAGE);
-  if (parsed.error) throw new VerificationError(parsed.error.trim(), "INVALID_ARGUMENTS");
   const state = await loadRunAuthoringState({ cwd, runId: parsed.runId });
   const loaded = await readProposalDocument({
     cwd,
@@ -594,12 +589,12 @@ async function runProposalShowCommand({ args, cwd, output }) {
   if (parsed.json) {
     output.write(
       `${JSON.stringify(
-        {
+        redactEndpointFields({
           runId: parsed.runId,
           proposal,
           context: doc.context,
           history,
-        },
+        }),
         null,
         2,
       )}\n`,
@@ -690,17 +685,35 @@ async function runProposalShowCommand({ args, cwd, output }) {
 }
 
 async function runProposalAcceptCommand({ args, cwd, output }) {
-  if (args.length < 2 || args.length > 2 || args.some((arg) => arg.startsWith("--"))) {
-    throw new VerificationError(PROPOSAL_ACCEPT_USAGE.trim(), "INVALID_ARGUMENTS");
+  const { options: optionSpec, ...parseOptions } =
+    COMMAND_ARGUMENT_SPECS[PROPOSAL_ACCEPT_KEY];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage(PROPOSAL_ACCEPT_KEY),
+    ...parseOptions,
+  });
+  if (parsed.help) {
+    output.write(getHelpText(PROPOSAL_ACCEPT_KEY));
+    return 0;
   }
-  const [runId, proposalId] = args;
+  const [runId, proposalId] = parsed.positionals;
   const result = await acceptProposal({ cwd, runId, proposalId });
+  const planPath = runPlanPath(cwd, runId);
+  if (parsed.options.json) {
+    writeJson(output, {
+      runId,
+      proposalId,
+      checkId: result.checkId,
+      proposal: result.proposal,
+      planPath,
+    });
+    return 0;
+  }
   const lines = [
     `Accepted proposal ${proposalId} as check ${result.checkId}.`,
     `Requirement: ${result.proposal.requirementId} criterion ${result.proposal.criterionIndex + 1}`,
     `Method: ${result.proposal.method}`,
-    `Plan: ${runPlanPath(cwd, runId)}`,
-    `Run 'agent-qa verify run ${runId}' to execute the plan.`,
+    `Plan: ${planPath}`,
+    `Run 'veriqo verify run ${runId}' to execute the plan.`,
     "Each accepted check still needs fresh permission and fresh evidence. Approval and evidence are never reused.",
   ];
   output.write(`${lines.join("\n")}\n`);
@@ -708,42 +721,49 @@ async function runProposalAcceptCommand({ args, cwd, output }) {
 }
 
 function parseRejectArgs(args) {
-  if (args.length < 3) return { error: PROPOSAL_REJECT_USAGE };
-  const [runId, proposalId, ...options] = args;
-  if (runId.startsWith("--") || proposalId.startsWith("--")) {
-    return { error: PROPOSAL_REJECT_USAGE };
+  const { options: optionSpec, ...parseOptions } =
+    COMMAND_ARGUMENT_SPECS[PROPOSAL_REJECT_KEY];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage(PROPOSAL_REJECT_KEY),
+    ...parseOptions,
+  });
+  if (parsed.help) return { help: true };
+  const reason = typeof parsed.options.reason === "string" ? parsed.options.reason.trim() : "";
+  if (!reason) {
+    throw new CliError("Usage: --reason needs a non-empty text value.", {
+      code: "INVALID_ARGUMENTS",
+      usage: getUsage(PROPOSAL_REJECT_KEY),
+    });
   }
-  let reason = null;
-  for (let index = 0; index < options.length; index += 1) {
-    const option = options[index];
-    if (option === "--reason") {
-      const value = options[index + 1];
-      if (value === undefined || value.startsWith("--")) {
-        return { error: "Usage: --reason needs a non-empty text value.\n" };
-      }
-      reason = value;
-      index += 1;
-    } else if (option.startsWith("--reason=")) {
-      reason = option.slice("--reason=".length);
-    } else {
-      return { error: PROPOSAL_REJECT_USAGE };
-    }
-  }
-  if (!reason || !reason.trim()) {
-    return { error: "Usage: --reason needs a non-empty text value.\n" };
-  }
-  return { runId, proposalId, reason };
+  return {
+    runId: parsed.positionals[0],
+    proposalId: parsed.positionals[1],
+    reason,
+    json: parsed.options.json === true,
+  };
 }
 
 async function runProposalRejectCommand({ args, cwd, output }) {
   const parsed = parseRejectArgs(args);
-  if (parsed.error) throw new VerificationError(parsed.error.trim(), "INVALID_ARGUMENTS");
+  if (parsed.help) {
+    output.write(getHelpText(PROPOSAL_REJECT_KEY));
+    return 0;
+  }
   const result = await rejectProposal({
     cwd,
     runId: parsed.runId,
     proposalId: parsed.proposalId,
     reason: parsed.reason,
   });
+  if (parsed.json) {
+    writeJson(output, {
+      runId: parsed.runId,
+      proposalId: parsed.proposalId,
+      proposal: result.proposal,
+      reason: result.proposal.rejectionReason,
+    });
+    return 0;
+  }
   const lines = [
     `Rejected proposal ${parsed.proposalId}.`,
     `Reason: ${result.proposal.rejectionReason}`,
@@ -754,19 +774,18 @@ async function runProposalRejectCommand({ args, cwd, output }) {
 }
 
 async function runCoverageCommand({ args, cwd, output }) {
-  if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
-    output.write(authoringHelpText);
+  const parsed = parseListJsonArgs(args, COVERAGE_KEY);
+  if (parsed.help) {
+    output.write(getHelpText(COVERAGE_KEY));
     return 0;
   }
-  const parsed = parseListJsonArgs(args, COVERAGE_USAGE);
-  if (parsed.error) throw new VerificationError(parsed.error.trim(), "INVALID_ARGUMENTS");
   const coverage = await loadRunCoverage({
     cwd,
     runId: parsed.runId,
     persist: true,
   });
   if (parsed.json) {
-    output.write(`${JSON.stringify(coverage, null, 2)}\n`);
+    writeJson(output, redactEndpointFields(coverage));
   } else {
     output.write(formatCoverageText(coverage));
   }
@@ -781,58 +800,67 @@ export async function runAuthoringVerifyCommand({
   errorOutput,
 }) {
   const errors = errorOutput ?? output;
-  try {
-    if (command === "author") {
-      if (args.length === 0) {
-        errors.write(`${AUTHOR_USAGE}Run 'agent-qa verify --help' to see all authoring commands.\n`);
-        return 1;
-      }
-      if (args[0] === "--help" || args[0] === "-h") {
-        output.write(authoringHelpText);
+  if (command === "author") {
+    if (args.length === 0) {
+      output.write(getHelpText("verify author"));
+      return 0;
+    }
+    if (isHelpArg(args[0])) {
+      if (args.length === 1) {
+        output.write(getHelpText("verify author"));
         return 0;
       }
-      if (args[0] !== "configure") {
-        errors.write(
-          `Unknown author command or option: ${args.join(" ")}\nRun 'agent-qa verify author configure --help' for usage.\n`,
-        );
-        return 1;
-      }
-      return await runAuthorConfigureCommand({ args: args.slice(1), cwd, output });
+      throw new CliError(`Unexpected argument: ${args[1]}`, {
+        code: "INVALID_ARGUMENTS",
+        usage: getUsage("verify author"),
+      });
     }
-    if (command === "propose") {
-      return await runProposeCommand({ args, cwd, output });
+    if (args[0] !== "configure") {
+      throw new CliError(`Unknown author command or option: ${args.join(" ")}`, {
+        code: "UNKNOWN_COMMAND",
+        hint: "Run 'veriqo verify author --help' for usage.",
+        usage: getUsage("verify author"),
+      });
     }
-    if (command === "proposals") {
-      return await runProposalsCommand({ args, cwd, output });
-    }
-    if (command === "proposal") {
-      const [subcommand, ...rest] = args;
-      if (subcommand === "--help" || subcommand === "-h") {
-        output.write(authoringHelpText);
-        return 0;
-      }
-      if (subcommand === "show") return await runProposalShowCommand({ args: rest, cwd, output });
-      if (subcommand === "accept") {
-        return await runProposalAcceptCommand({ args: rest, cwd, output });
-      }
-      if (subcommand === "reject") {
-        return await runProposalRejectCommand({ args: rest, cwd, output });
-      }
-      errors.write(
-        `Unknown proposal command or option: ${args.join(" ")}\nUsage: agent-qa verify proposal <show|accept|reject> ...\n`,
-      );
-      return 1;
-    }
-    if (command === "coverage") {
-      return await runCoverageCommand({ args, cwd, output });
-    }
-    errors.write(`Unknown authoring command: ${command}\n`);
-    return 1;
-  } catch (error) {
-    if (error instanceof VerificationError || error instanceof RequirementsError) {
-      errors.write(`${error.message}\n`);
-      return 1;
-    }
-    throw error;
+    return runAuthorConfigureCommand({ args: args.slice(1), cwd, output });
   }
+  if (command === "propose") {
+    return runProposeCommand({ args, cwd, output, errorOutput: errors });
+  }
+  if (command === "proposals") {
+    return runProposalsCommand({ args, cwd, output });
+  }
+  if (command === "proposal") {
+    const [subcommand, ...rest] = args;
+    if (!subcommand) {
+      output.write(getHelpText("verify proposal"));
+      return 0;
+    }
+    if (isHelpArg(subcommand)) {
+      if (args.length === 1) {
+        output.write(getHelpText("verify proposal"));
+        return 0;
+      }
+      throw new CliError(`Unexpected argument: ${args[1]}`, {
+        code: "INVALID_ARGUMENTS",
+        usage: getUsage("verify proposal"),
+      });
+    }
+    if (subcommand === "show") return runProposalShowCommand({ args: rest, cwd, output });
+    if (subcommand === "accept") return runProposalAcceptCommand({ args: rest, cwd, output });
+    if (subcommand === "reject") return runProposalRejectCommand({ args: rest, cwd, output });
+    throw new CliError(`Unknown proposal command or option: ${args.join(" ")}`, {
+      code: "UNKNOWN_COMMAND",
+      hint: "Run 'veriqo verify proposal --help' for usage.",
+      usage: getUsage("verify proposal"),
+    });
+  }
+  if (command === "coverage") {
+    return runCoverageCommand({ args, cwd, output });
+  }
+  throw new CliError(`Unknown authoring command: ${command}`, {
+    code: "UNKNOWN_COMMAND",
+    hint: "Run 'veriqo verify --help' for usage.",
+    usage: getUsage("verify"),
+  });
 }

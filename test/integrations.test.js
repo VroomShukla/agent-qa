@@ -97,12 +97,14 @@ test("resolveProjectIntegration uses the coding agent selected during init", asy
 });
 
 test("CLI lists available integrations", () => {
-  for (const args of [["integrations"], ["integrations", "list"]]) {
-    const result = execute(args, process.cwd());
-    assert.equal(result.status, 0, result.stderr);
-    for (const name of ["Claude Code", "OpenAI Codex", "Cursor", "Gemini CLI", "Google Antigravity"]) {
-      assert.match(result.stdout, new RegExp(name));
-    }
+  const help = execute(["integrations"], process.cwd());
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /Usage: veriqo integrations <command>/);
+  assert.match(help.stdout, /List available coding agent integrations/);
+  const result = execute(["integrations", "list"], process.cwd());
+  assert.equal(result.status, 0, result.stderr);
+  for (const name of ["Claude Code", "OpenAI Codex", "Cursor", "Gemini CLI", "Google Antigravity"]) {
+    assert.match(result.stdout, new RegExp(name));
   }
 });
 
@@ -111,7 +113,8 @@ test("CLI status requires an initialized project", async (t) => {
   const result = execute(["integrations", "status"], cwd);
 
   assert.equal(result.status, 1);
-  assert.match(result.stdout, /not initialized/i);
+  assert.match(result.stderr, /not initialized/i);
+  assert.equal(result.stdout, "");
 });
 
 test("CLI status reads the agent chosen by init", async (t) => {

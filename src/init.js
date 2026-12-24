@@ -1,17 +1,57 @@
-import { access, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, readFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { emitKeypressEvents } from "node:readline";
 import { createInterface } from "node:readline/promises";
 import { findIntegration } from "./integrations/index.js";
+import {
+  ensureSafeDirectory,
+  isStorageSafetyError,
+  readStorageFile,
+  writeFileExclusive,
+} from "./storage/safe-storage.js";
 
-const directories = ["tasks", "requirements", "verification-runs", "evidence", "reports"];
+export const projectDirectories = Object.freeze([
+  "tasks",
+  "requirements",
+  "verification-runs",
+  "evidence",
+  "reports",
+]);
+const directories = projectDirectories;
+
+export const agentQaIgnoreText = `# Veriqo local state can contain private prompts, requirements, and evidence.
+# Keep this file under version control and leave all other local state untracked.
+*
+!.gitignore
+`;
+
+export async function ensureAgentQaIgnore(cwd) {
+  const root = resolve(cwd);
+  const agentQaDir = join(root, ".agent-qa");
+  await ensureSafeDirectory(root, agentQaDir);
+  try {
+    await writeFileExclusive(root, join(agentQaDir, ".gitignore"), agentQaIgnoreText);
+    return true;
+  } catch (error) {
+    if (
+      error.code === "EEXIST" ||
+      error.code === "EISDIR" ||
+      error.code === "STORAGE_UNSAFE_TARGET"
+    ) {
+      return false;
+    }
+    throw error;
+  }
+}
 
 export async function ensureProjectDirectories(cwd) {
-  const agentQaDir = join(resolve(cwd), ".agent-qa");
-  await mkdir(agentQaDir, { recursive: true });
+  const root = resolve(cwd);
+  const agentQaDir = join(root, ".agent-qa");
+  await ensureSafeDirectory(root, agentQaDir);
   for (const directory of directories) {
-    await mkdir(join(agentQaDir, directory), { recursive: true });
+    await ensureSafeDirectory(root, join(agentQaDir, directory));
   }
+  await ensureAgentQaIgnore(root);
   return agentQaDir;
 }
 
@@ -30,8 +70,33 @@ async function readJson(path) {
 
   try {
     return JSON.parse(await readFile(path, "utf8"));
+  } catch {
+    const readError = new Error(`Could not read ${path}: The file is not valid JSON.`);
+    readError.code = "CONFIG_READ_FAILED";
+    throw readError;
+  }
+}
+
+async function readStorageJson(cwd, path) {
+  let text;
+  try {
+    text = await readStorageFile(resolve(cwd), path, { encoding: "utf8" });
   } catch (error) {
-    throw new Error(`Could not read ${path}: ${error.message}`);
+    if (error.code === "ENOENT") return { exists: false, value: null };
+    const readError = new Error(
+      isStorageSafetyError(error)
+        ? `Could not read .agent-qa/config.json safely. ${error.message}`
+        : `Could not read ${path}: The file is not valid JSON.`,
+    );
+    readError.code = "CONFIG_READ_FAILED";
+    throw readError;
+  }
+  try {
+    return { exists: true, value: JSON.parse(text) };
+  } catch {
+    const readError = new Error(`Could not read ${path}: The file is not valid JSON.`);
+    readError.code = "CONFIG_READ_FAILED";
+    throw readError;
   }
 }
 
@@ -214,15 +279,17 @@ export async function initializeProject({ cwd = process.cwd(), input = process.s
   const agentQaDir = join(cwd, ".agent-qa");
   const configPath = join(agentQaDir, "config.json");
 
-  if (await exists(configPath)) {
-    const existingConfig = await readJson(configPath);
+  const existing = await readStorageJson(cwd, configPath);
+  if (existing.exists) {
+    const existingConfig = existing.value;
     if (!existingConfig || typeof existingConfig !== "object") {
       throw new Error(`${configPath} does not contain a valid configuration object. It was left unchanged.`);
     }
     for (const directory of directories) {
-      await mkdir(join(agentQaDir, directory), { recursive: true });
+      await ensureSafeDirectory(cwd, join(agentQaDir, directory));
     }
-    output.write(`Agent QA is already initialized for ${existingConfig.project?.name ?? "this project"}. Existing configuration was left unchanged.\n`);
+    await ensureAgentQaIgnore(cwd);
+    output.write(`Veriqo is already initialized for ${existingConfig.project?.name ?? "this project"}. Existing configuration was left unchanged.\n`);
     return existingConfig;
   }
 
@@ -265,8 +332,8 @@ export async function initializeProject({ cwd = process.cwd(), input = process.s
   const serverChoice = await selectOption({
     input,
     output,
-    title: "How can Agent QA start your app for a check?",
-    description: "This runs your app locally so Agent QA can check it during task verification.",
+    title: "How can Veriqo start your app for a check?",
+    description: "This runs your app locally so Veriqo can check it during task verification.",
     options: serverOptions,
     defaultIndex: defaultServerIndex,
     prompt,
@@ -301,21 +368,22 @@ export async function initializeProject({ cwd = process.cwd(), input = process.s
     },
   };
 
-  await mkdir(agentQaDir, { recursive: true });
+  await ensureSafeDirectory(cwd, agentQaDir);
   for (const directory of directories) {
-    await mkdir(join(agentQaDir, directory), { recursive: true });
+    await ensureSafeDirectory(cwd, join(agentQaDir, directory));
   }
+  await ensureAgentQaIgnore(cwd);
 
   try {
-    await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
+    await writeFileExclusive(cwd, configPath, `${JSON.stringify(config, null, 2)}\n`);
   } catch (error) {
     if (error.code === "EEXIST") {
-      output.write("Agent QA was initialized in this project while setup was running. Existing configuration was left unchanged.\n");
-      return readJson(configPath);
+      output.write("Veriqo was initialized in this project while setup was running. Existing configuration was left unchanged.\n");
+      return (await readStorageJson(cwd, configPath)).value;
     }
     throw error;
   }
 
-  output.write(`Initialized Agent QA for ${project.name} in ${agentQaDir}\n`);
+  output.write(`Initialized Veriqo for ${project.name} in ${agentQaDir}\n`);
   return config;
 }

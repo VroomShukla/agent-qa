@@ -7,6 +7,10 @@ import { test } from "node:test";
 import { run } from "../src/cli.js";
 
 const smokeEnabled = process.env.AGENT_QA_REAL_AGENT_SMOKE === "1";
+const selectionValue = (process.env.AGENT_QA_REAL_AGENT_SMOKE_AGENTS ?? "").trim();
+const selectedAgents = selectionValue
+  ? [...new Set(selectionValue.split(",").map((value) => value.trim().toLowerCase()).filter(Boolean))]
+  : [];
 
 const realAgentCases = [
   {
@@ -14,32 +18,69 @@ const realAgentCases = [
     name: "Claude Code",
     envVar: "AGENT_QA_REAL_SMOKE_CLAUDE_CODE_COMMAND",
     note: "Set the command to a JSON array that runs Claude Code and includes the {prompt} placeholder.",
+    manualOnly: false,
   },
   {
     id: "openai-codex",
     name: "OpenAI Codex",
     envVar: "AGENT_QA_REAL_SMOKE_OPENAI_CODEX_COMMAND",
     note: "Trust the project hooks in /hooks before running the configured Codex command.",
+    manualOnly: false,
   },
   {
     id: "cursor",
     name: "Cursor",
     envVar: "AGENT_QA_REAL_SMOKE_CURSOR_COMMAND",
-    note: "Cursor is normally editor-hosted with workspace trust. Use the manual checklist in README.md unless a noninteractive command is available.",
+    note: "Cursor is editor-hosted and has no reliable noninteractive command. Use the manual checklist in CONTRIBUTING.md.",
+    manualOnly: true,
   },
   {
     id: "gemini-cli",
     name: "Gemini CLI",
     envVar: "AGENT_QA_REAL_SMOKE_GEMINI_CLI_COMMAND",
     note: "Review the first-run hook warning before running the configured Gemini CLI command.",
+    manualOnly: false,
   },
   {
     id: "google-antigravity",
     name: "Google Antigravity",
     envVar: "AGENT_QA_REAL_SMOKE_GOOGLE_ANTIGRAVITY_COMMAND",
-    note: "Antigravity is normally editor-hosted with workspace trust and has no session-end hook. Use the manual checklist in README.md unless a noninteractive command is available.",
+    note: "Antigravity is editor-hosted, has no session-end hook, and has no reliable noninteractive command. Use the manual checklist in CONTRIBUTING.md.",
+    manualOnly: true,
   },
 ];
+
+const automatedAgentIds = new Set(
+  realAgentCases.filter((caseData) => !caseData.manualOnly).map((caseData) => caseData.id),
+);
+const manualOnlyAgentIds = new Set(
+  realAgentCases.filter((caseData) => caseData.manualOnly).map((caseData) => caseData.id),
+);
+const selectionErrors = [];
+if (smokeEnabled) {
+  if (selectedAgents.length === 0) {
+    selectionErrors.push(
+      "AGENT_QA_REAL_AGENT_SMOKE=1 requires AGENT_QA_REAL_AGENT_SMOKE_AGENTS to list at least one agent ID.",
+    );
+  }
+  for (const id of selectedAgents) {
+    if (manualOnlyAgentIds.has(id)) {
+      selectionErrors.push(
+        `${id} is manual-only because it has no reliable noninteractive command. Use the manual checklist instead.`,
+      );
+    } else if (!automatedAgentIds.has(id)) {
+      selectionErrors.push(
+        `Unknown real-agent ID ${id}. Supported automated agents: ${[...automatedAgentIds].join(", ")}.`,
+      );
+    }
+  }
+}
+
+if (smokeEnabled && selectionErrors.length > 0) {
+  test("real-agent smoke selection is explicitly configured", () => {
+    assert.fail(selectionErrors.join(" "));
+  });
+}
 
 function captureOutput() {
   let text = "";
@@ -105,15 +146,24 @@ for (const caseData of realAgentCases) {
   const commandValue = process.env[caseData.envVar];
   let skip = false;
   if (!smokeEnabled) {
-    skip = "Optional real-agent smoke test. Set AGENT_QA_REAL_AGENT_SMOKE=1 and configure the agent command to run it.";
-  } else if (!commandValue) {
-    skip = `${caseData.name} real-agent command is not configured in ${caseData.envVar}. ${caseData.note}`;
+    skip =
+      "Optional real-agent smoke test. Set AGENT_QA_REAL_AGENT_SMOKE=1 and AGENT_QA_REAL_AGENT_SMOKE_AGENTS=<comma-separated agent IDs>, then configure each selected agent command.";
+  } else if (caseData.manualOnly) {
+    skip = `${caseData.name} is manual-only. ${caseData.note}`;
+  } else if (selectionErrors.length > 0) {
+    skip = `Not run because the real-agent selection is invalid: ${selectionErrors[0]}`;
+  } else if (!selectedAgents.includes(caseData.id)) {
+    skip = `${caseData.name} is not selected in AGENT_QA_REAL_AGENT_SMOKE_AGENTS.`;
   }
 
   test(
     `${caseData.name} real-agent smoke captures a prompt through installed hooks`,
     { skip },
     async (t) => {
+      assert.ok(
+        commandValue,
+        `${caseData.name} is enabled in AGENT_QA_REAL_AGENT_SMOKE_AGENTS but ${caseData.envVar} is not configured. ${caseData.note}`,
+      );
       const command = parseCommand(commandValue);
       const cwd = await tempDir(t);
       await writeFile(
@@ -131,7 +181,7 @@ for (const caseData of realAgentCases) {
       assert.equal(setupResult.ok, true);
       assert.equal(setupResult.integration.id, caseData.id);
 
-      const marker = `Agent QA real-agent smoke ${caseData.id} ${Date.now()}`;
+      const marker = `Veriqo real-agent smoke ${caseData.id} ${Date.now()}`;
       const args = command.map((arg) => arg.replaceAll("{prompt}", marker).replaceAll("{cwd}", cwd));
       const result = spawnSync(args[0], args.slice(1), {
         cwd,

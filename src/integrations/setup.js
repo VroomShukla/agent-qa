@@ -1,68 +1,25 @@
 import { join, resolve } from "node:path";
+import { parseCommandArgs } from "../cli/args.js";
+import { COMMAND_ARGUMENT_SPECS } from "../cli/command-options.js";
+import { CliError, writeJson } from "../cli/errors.js";
+import { getUsage, setupHelpText } from "../cli/help.js";
 import { isPromptCaptureEnabled, readProjectConfig, writeProjectConfig } from "../config.js";
 import { detectProject, ensureProjectDirectories } from "../init.js";
 import { findIntegration } from "./index.js";
 
-export const setupHelpText = `Usage: agent-qa setup [options]
-
-Options:
-  --agent <name>               Coding agent name or alias (for example "Claude Code", "Codex", "gemini")
-  --server-command <command>   Development server command for browser checks
-  --enable-prompt-capture      Enable local prompt capture (disabled by default)
-  --json                       Print machine-readable JSON
-
-The setup command initializes an uninitialized project when --agent is supplied.
-It saves configuration, installs the selected integration, runs its self-test, and preserves existing settings.`;
+export { setupHelpText };
 
 function parseSetupArgs(args) {
-  const options = {
-    agent: null,
-    serverCommand: undefined,
-    enablePromptCapture: false,
-    json: false,
-    help: false,
-  };
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === "--help" || arg === "-h") {
-      options.help = true;
-    } else if (arg === "--json") {
-      options.json = true;
-    } else if (arg === "--enable-prompt-capture") {
-      options.enablePromptCapture = true;
-    } else if (arg === "--agent" || arg === "--server-command") {
-      const value = args[index + 1];
-      if (typeof value !== "string" || !value.trim()) {
-        return { error: `Missing value for ${arg}.` };
-      }
-      if (arg === "--agent") options.agent = value.trim();
-      else options.serverCommand = value.trim();
-      index += 1;
-    } else if (arg.startsWith("--agent=") || arg.startsWith("--server-command=")) {
-      const equals = arg.indexOf("=");
-      const key = arg.slice(0, equals);
-      const value = arg.slice(equals + 1).trim();
-      if (!value) return { error: `Missing value for ${key}.` };
-      if (key === "--agent") options.agent = value;
-      else options.serverCommand = value;
-    } else if (arg.startsWith("-")) {
-      return { error: `Unknown option: ${arg}` };
-    } else {
-      return { error: `Unexpected argument: ${arg}` };
-    }
-  }
-  return { options };
-}
-
-function writeFailure(output, json, message) {
-  if (json) output.write(`${JSON.stringify({ ok: false, error: message }, null, 2)}\n`);
-  else output.write(`${message}\n`);
-  return 1;
+  const { options: optionSpec, ...parseOptions } = COMMAND_ARGUMENT_SPECS.setup;
+  return parseCommandArgs(args, optionSpec, {
+    usage: getUsage("setup"),
+    ...parseOptions,
+  });
 }
 
 function formatSetupResult(result) {
   const lines = [
-    result.ok ? "Agent QA setup complete." : "Agent QA setup needs attention.",
+    result.ok ? "Veriqo setup complete." : "Veriqo setup needs attention.",
     `Agent: ${result.agent.name}${result.agent.id ? ` (${result.agent.id})` : " (custom)"}`,
     `Config: ${result.configPath}`,
   ];
@@ -78,7 +35,9 @@ function formatSetupResult(result) {
   }
   lines.push(`Prompt capture: ${result.promptCaptureEnabled ? "enabled" : "disabled"}`);
   if (!result.promptCaptureEnabled) {
-    lines.push("Prompt capture stays off until you opt in with 'agent-qa setup --enable-prompt-capture' or 'agent-qa tasks enable'.");
+    lines.push(
+      "Prompt capture stays off until you opt in with 'veriqo setup --enable-prompt-capture' or 'veriqo tasks enable'.",
+    );
   }
   if (result.note) lines.push(`Next: ${result.note}`);
   return `${lines.join("\n")}\n`;
@@ -86,29 +45,33 @@ function formatSetupResult(result) {
 
 export async function runSetupCommand({ args = [], cwd = process.cwd(), output }) {
   const parsed = parseSetupArgs(args);
-  if (parsed.error) {
-    writeFailure(output, args.includes("--json"), `${parsed.error}\n${setupHelpText}`);
-    return 1;
-  }
-  const options = parsed.options;
-  if (options.help) {
-    output.write(`${setupHelpText}\n`);
+  if (parsed.help) {
+    output.write(setupHelpText);
     return 0;
   }
+  const options = {
+    agent: parsed.options.agent ?? null,
+    serverCommand: parsed.options.serverCommand,
+    enablePromptCapture: parsed.options.enablePromptCapture === true,
+    json: parsed.options.json === true,
+  };
 
   const root = resolve(cwd);
   let config;
   try {
     config = await readProjectConfig(root);
   } catch (error) {
-    return writeFailure(output, options.json, error.message);
+    throw new CliError(error.message, { code: "CONFIG_READ_FAILED", cause: error });
   }
 
   if (!config && !options.agent) {
-    return writeFailure(
-      output,
-      options.json,
-      "Agent QA is not initialized in this project. Run 'agent-qa setup --agent <name>' or 'agent-qa init' first.",
+    throw new CliError(
+      "Veriqo is not initialized in this project. Run 'veriqo setup --agent <name>' or 'veriqo init' first.",
+      {
+        code: "NOT_INITIALIZED",
+        hint: "Run 'veriqo setup --agent <name>' or 'veriqo init' first.",
+        usage: getUsage("setup"),
+      },
     );
   }
 
@@ -142,16 +105,20 @@ export async function runSetupCommand({ args = [], cwd = process.cwd(), output }
       },
       ...(options.enablePromptCapture ? { promptCapture: { enabled: true } } : {}),
     };
-    await ensureProjectDirectories(root);
     created = true;
     changed = true;
   } else {
-    const currentAgent = config.codingAgent && typeof config.codingAgent === "object" && !Array.isArray(config.codingAgent)
-      ? { ...config.codingAgent }
-      : null;
+    const currentAgent =
+      config.codingAgent && typeof config.codingAgent === "object" && !Array.isArray(config.codingAgent)
+        ? { ...config.codingAgent }
+        : null;
 
     if (options.agent) {
-      const nextAgent = { ...(currentAgent ?? {}), name: integration?.name ?? options.agent, source: "user" };
+      const nextAgent = {
+        ...(currentAgent ?? {}),
+        name: integration?.name ?? options.agent,
+        source: "user",
+      };
       if (integration) nextAgent.id = integration.id;
       else delete nextAgent.id;
       config.codingAgent = nextAgent;
@@ -163,7 +130,9 @@ export async function runSetupCommand({ args = [], cwd = process.cwd(), output }
 
     if (options.serverCommand !== undefined) {
       const currentServer =
-        config.developmentServer && typeof config.developmentServer === "object" && !Array.isArray(config.developmentServer)
+        config.developmentServer &&
+        typeof config.developmentServer === "object" &&
+        !Array.isArray(config.developmentServer)
           ? config.developmentServer
           : {};
       config.developmentServer = {
@@ -176,7 +145,9 @@ export async function runSetupCommand({ args = [], cwd = process.cwd(), output }
 
     if (options.enablePromptCapture) {
       const currentCapture =
-        config.promptCapture && typeof config.promptCapture === "object" && !Array.isArray(config.promptCapture)
+        config.promptCapture &&
+        typeof config.promptCapture === "object" &&
+        !Array.isArray(config.promptCapture)
           ? config.promptCapture
           : {};
       config.promptCapture = { ...currentCapture, enabled: true };
@@ -189,8 +160,8 @@ export async function runSetupCommand({ args = [], cwd = process.cwd(), output }
       ? config.codingAgent.name
       : integration?.name ?? options.agent ?? "unknown";
 
+  await ensureProjectDirectories(root);
   if (created || changed) {
-    await ensureProjectDirectories(root);
     await writeProjectConfig(root, config);
   }
 
@@ -199,7 +170,11 @@ export async function runSetupCommand({ args = [], cwd = process.cwd(), output }
     try {
       await integration.install({ cwd: root, config, agentName });
     } catch (error) {
-      return writeFailure(output, options.json, `Could not install ${integration.name} integration: ${error.message}`);
+      throw new CliError(`Could not install ${integration.name} integration: ${error.message}`, {
+        code: error?.code ?? "INTEGRATION_INSTALL_FAILED",
+        usage: getUsage("setup"),
+        cause: error,
+      });
     }
     status = await integration.status({ cwd: root, config, agentName });
   }
@@ -234,13 +209,13 @@ export async function runSetupCommand({ args = [], cwd = process.cwd(), output }
     promptCaptureEnabled,
     note: integration
       ? integration.trustNote ?? null
-      : "No dedicated integration exists for this agent. Use 'agent-qa tasks add' to capture prompts manually.",
+      : "No dedicated integration exists for this agent. Use 'veriqo tasks add' to capture prompts manually.",
   };
 
   if (!healthy && integration) {
     result.error = status?.message ?? "Integration installation did not pass its health checks.";
   }
-  if (options.json) output.write(`${JSON.stringify(result, null, 2)}\n`);
+  if (options.json) writeJson(output, result);
   else output.write(formatSetupResult(result));
   return healthy ? 0 : 1;
 }

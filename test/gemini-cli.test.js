@@ -103,7 +103,7 @@ test("Gemini CLI install refuses to overwrite invalid settings", async (t) => {
   assert.equal(await readFile(join(geminiDir, "settings.json"), "utf8"), "not json\n");
 });
 
-test("Gemini CLI remove deletes only Agent QA hooks and script", async (t) => {
+test("Gemini CLI remove deletes only Veriqo hooks and script", async (t) => {
   const cwd = await tempProject(t);
   const geminiDir = join(cwd, ".gemini");
   await mkdir(geminiDir, { recursive: true });

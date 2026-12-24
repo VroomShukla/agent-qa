@@ -1,0 +1,27 @@
+{
+  "steps": [
+    { "action": "goto", "path": "/" },
+    {
+      "action": "fill",
+      "locator": { "label": "Email address" },
+      "value": "qa@example.test"
+    },
+    {
+      "action": "fill",
+      "locator": { "label": "Password" },
+      "value": "Synthetic-Pass-123!",
+      "sensitive": true
+    },
+    {
+      "action": "click",
+      "locator": { "role": "button", "name": "Sign in" }
+    },
+    { "action": "expect-visible", "locator": { "role": "status" } },
+    {
+      "action": "expect-text",
+      "locator": { "role": "status" },
+      "text": "Authentication is not configured in this demo."
+    },
+    { "action": "expect-url", "path": "/" }
+  ]
+}

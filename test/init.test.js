@@ -71,7 +71,7 @@ test("init prompts for undetected agent and server details and saves the answers
 
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Which coding agent do you use in this project/);
-  assert.match(result.stdout, /How can Agent QA start your app/);
+  assert.match(result.stdout, /How can Veriqo start your app/);
 
   const config = JSON.parse(await readFile(join(projectDir, ".agent-qa", "config.json"), "utf8"));
   assert.equal(config.project.name, "plain-project");
