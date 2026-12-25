@@ -16,7 +16,9 @@ Veriqo is tested in CI with Node.js 24 and Node.js 26 on GitHub-hosted Ubuntu, W
 
 ## Install
 
-Install the package globally, then run `veriqo` commands:
+**Release status:** `veriqo@0.1.0` is not yet published on npm. The install commands below apply after the first npm release. Until then, run from a source checkout with `npm run veriqo -- --help` (see [Contributing](CONTRIBUTING.md#development-setup)).
+
+After the npm release, install the package globally, then run `veriqo` commands:
 
 ```sh
 npm install --global veriqo
@@ -170,6 +172,14 @@ npm run test:real-agents
 ```
 
 The build checks JavaScript syntax. The offline suite uses Node's built-in test runner and local mocks. It needs no internet access, Gemini API calls, real coding agents, or Playwright. Optional browser tests skip by default when Playwright or Chromium is unavailable; CI runs them in required mode. Optional real-agent tests need explicit selected agents and stay out of the default required suite. Package validation checks archive contents and installs the package in a clean temporary prefix. See [Contributing](CONTRIBUTING.md) for test groups, CI checks, and platform limits.
+
+## Support, security, and contributing
+
+- [Support](SUPPORT.md) lists documentation, troubleshooting, issue templates, and support scope.
+- [Security policy](SECURITY.md) explains private vulnerability reporting and supported versions. Do not open a public issue for vulnerabilities.
+- [Code of conduct](CODE_OF_CONDUCT.md) describes community expectations.
+- [Contributing](CONTRIBUTING.md) covers development setup, tests, and pull request expectations.
+- [Releasing](RELEASING.md) documents versioning, tags, GitHub Releases, and npm publication steps.
 
 ## License
 

@@ -1,0 +1,38 @@
+name: Question
+description: Ask a question about using Veriqo.
+title: "[Question]: "
+labels:
+  - question
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read the documentation index and troubleshooting guide first. Do not include API keys, secrets, personal data, or private project content.
+  - type: textarea
+    id: question
+    attributes:
+      label: Question
+      description: What do you need help with?
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Include the Veriqo version, Node.js version, operating system, agent integration, and command you ran.
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: What you already tried
+      description: List the documentation, commands, or fixes you tried. Remove secrets and private paths.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and documentation for an answer.
+          required: true
+        - label: I removed secrets, private data, and machine-specific paths from this question.
+          required: true

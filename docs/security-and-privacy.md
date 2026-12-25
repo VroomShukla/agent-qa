@@ -163,4 +163,4 @@ The default test suite does not call external networks, Gemini, or real coding a
 
 ## Reporting a security issue
 
-Do not open a public issue with exploit details or private data. Use a private reporting channel for the repository when one is available. Keep reports free of real prompts, keys, and `.agent-qa/` files.
+Do not open a public issue with exploit details or private data. Follow the [Security policy](../SECURITY.md) for supported versions and reporting steps. Use GitHub's [private vulnerability reporting form](https://github.com/VroomShukla/veriqo/security/advisories/new). Keep reports free of real prompts, keys, and `.agent-qa/` files.

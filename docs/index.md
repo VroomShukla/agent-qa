@@ -29,6 +29,10 @@ Use this page to find the right guide.
 ## Project and development
 
 - [Demo login app](../examples/demo-login-app/README.md): runnable example project.
+- [Support](../SUPPORT.md): help routes, issue templates, and support scope.
+- [Security policy](../SECURITY.md): supported versions and private vulnerability reporting.
+- [Code of conduct](../CODE_OF_CONDUCT.md): community expectations and enforcement.
 - [Contributing](../CONTRIBUTING.md): development setup, tests, and internal structure.
+- [Releasing](../RELEASING.md): maintainer versioning, release, and npm steps.
 - [Changelog](../CHANGELOG.md): release and implementation history.
 - [Project README](../README.md): short overview and installation.

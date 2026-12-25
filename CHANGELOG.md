@@ -1,8 +1,10 @@
 # Changelog
 
-All notable changes to Veriqo are recorded here. The format follows a human-readable release and unreleased change list.
+All notable changes to Veriqo are recorded here. The format follows Keep a Changelog.
 
-## 0.1.0 - 2026-12-23
+Veriqo 0.1.0 is the planned first public release. It is not yet tagged, released, or published on npm.
+
+## 0.1.0 - Unreleased
 
 ### Added
 
@@ -22,6 +24,19 @@ All notable changes to Veriqo are recorded here. The format follows a human-read
 - User documentation covering quickstart, concepts, verification, integrations, CLI reference, configuration, security and privacy, troubleshooting, upgrading, and workflows.
 - Runnable Node-only `examples/demo-login-app` project with tests, browser recipes, and a complete workflow guide.
 - Automated tests for documentation links, anchors, JSON examples, CLI references, privacy, npm packaging, and the demo workflow.
+- Cross-platform tests for Windows junctions and links, POSIX permissions and `O_NOFOLLOW`, hard-link detection, paths with spaces and Unicode, Windows path normalization, macOS real-path aliases and case behavior, process-tree cleanup, Windows `.cmd` and `.bat` execution, all five hook integrations, and installed CLI shims.
+- Required CI workflow for quality, the Node.js 24 and 26 cross-platform offline matrix, package validation, and required browser tests.
+- Optional integration workflow for manual and scheduled checks. It does not run on pull requests.
+- Stronger package validation for archive exclusions, metadata, all docs and examples, clean temporary install, direct CLI shims, npm execution, version, help, build, and demo tests.
+- Community and release readiness files: security policy, support guide, code of conduct, issue forms, pull request template, release guide, code owners, Dependabot configuration, and release note categories.
+
+### Changed
+
+- Raised the minimum supported Node.js version to 24. CI tests Node.js 24 and Node.js 26 on GitHub-hosted Ubuntu, Windows, and macOS runners and records `process.platform` and `process.arch`.
+- Added explicit test groups and commands: `test:offline`, `test:package`, `test:browser`, and `test:real-agents`. `npm test` keeps the full suite behavior.
+- Browser tests support required mode. Required mode fails when Playwright or Chromium is missing and verifies both tests run without skips.
+- Real-agent smoke tests require explicit agent selection and configured commands. Cursor and Google Antigravity remain manual-only.
+- Updated repository references to `https://github.com/VroomShukla/veriqo` and documented that 0.1.0 is not yet published on npm.
 
 ### Security
 
@@ -30,19 +45,4 @@ All notable changes to Veriqo are recorded here. The format follows a human-read
 - Agent settings and hook files are read and removed with safe-storage checks.
 - Browser recipes and managed server commands are restricted to validated local operations with explicit permission.
 - Cloud authoring requires `--allow-cloud` consent before project context is sent to Gemini or a non-local Ollama endpoint. `--preview` is optional and shows redacted context without sending it.
-
-## Unreleased
-
-### Changed
-
-- Raised the minimum supported Node.js version to 24. CI tests Node.js 24 and Node.js 26 on GitHub-hosted Ubuntu, Windows, and macOS runners and records `process.platform` and `process.arch`.
-- Added explicit test groups and commands: `test:offline`, `test:package`, `test:browser`, and `test:real-agents`. `npm test` keeps the full suite behavior.
-- Browser tests support required mode. Required mode fails when Playwright or Chromium is missing and verifies both tests run without skips.
-- Real-agent smoke tests require explicit agent selection and configured commands. Cursor and Google Antigravity remain manual-only.
-
-### Added
-
-- Cross-platform tests for Windows junctions and links, POSIX permissions and `O_NOFOLLOW`, hard-link detection, paths with spaces and Unicode, Windows path normalization, macOS real-path aliases and case behavior, process-tree cleanup, Windows `.cmd` and `.bat` execution, all five hook integrations, and installed CLI shims.
-- Required CI workflow for quality, the Node.js 24 and 26 cross-platform offline matrix, package validation, and required browser tests.
-- Optional integration workflow for manual and scheduled checks. It does not run on pull requests.
-- Stronger package validation for archive exclusions, metadata, all docs and examples, clean temporary install, direct CLI shims, npm execution, version, help, build, and demo tests.
+- CI checkout steps no longer persist GitHub credentials in the Git configuration.

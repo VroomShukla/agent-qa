@@ -2,6 +2,13 @@
 
 Veriqo is a native JavaScript project for Node.js 24 or newer. It has no runtime or development dependencies. Use Node's built-in modules and test runner.
 
+## Community and support
+
+- Follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+- Read [Support](SUPPORT.md) for help routes, issue templates, and support scope.
+- Read the [Security policy](SECURITY.md) before reporting a vulnerability. Do not open a public issue for security reports.
+- Use the issue templates for bug reports, feature requests, and questions.
+
 ## Supported Node.js and platforms
 
 - Minimum supported Node.js: 24. `package.json` declares `engines.node` as `>=24`.
@@ -22,8 +29,8 @@ Known platform limits:
 ## Development setup
 
 ```sh
-git clone https://github.com/VroomShukla/agent-qa.git
-cd agent-qa
+git clone https://github.com/VroomShukla/veriqo.git
+cd veriqo
 npm ci
 npm run build
 npm test
@@ -57,11 +64,20 @@ npm run veriqo -- --version
 | `scripts/run-tests.mjs` | Cross-platform test group runner. It spawns Node with explicit file paths. |
 | `.github/workflows/ci.yml` | Required quality, offline matrix, package, and browser checks. |
 | `.github/workflows/optional-integrations.yml` | Manual and scheduled optional checks. |
+| `.github/ISSUE_TEMPLATE/` | Issue forms for bug reports, feature requests, and questions. |
+| `.github/pull_request_template.md` | Pull request checklist and test summary template. |
+| `.github/CODEOWNERS` | Default review owner for the repository. |
+| `.github/release.yml` | Release note categories for generated drafts. |
+| `.github/dependabot.yml` | Weekly npm and GitHub Actions update checks. |
 | `test/` | Built-in Node test suite. |
 | `docs/` | User documentation. |
 | `examples/` | Runnable example projects and recipes. |
 | `README.md` | Short project overview. |
 | `CHANGELOG.md` | User-facing change history. |
+| `SECURITY.md` | Supported versions and private vulnerability reporting steps. |
+| `SUPPORT.md` | Help routes and support scope. |
+| `CODE_OF_CONDUCT.md` | Community expectations and enforcement. |
+| `RELEASING.md` | Maintainer versioning, release, and npm steps. |
 
 Internal legacy names remain for compatibility: the package executable is `bin/agent-qa.js`, local state lives under `.agent-qa/`, and hook scripts are named `agent-qa-*.mjs`. User-facing commands, output, and current documentation use Veriqo.
 
@@ -249,12 +265,14 @@ The project currently has no dependencies and no hosted services. Prefer built-i
 
 ## Pull requests and releases
 
-- Keep changes focused and include tests for changed behavior.
+- Keep changes focused, link the related issue, and include tests for changed behavior. Use the pull request template.
 - Run `npm run build`, `npm test`, `npm run test:package`, and `git diff --check` before you propose a change. `npm test` includes optional groups that skip unavailable tools; use `npm run test:offline` for the required offline result.
+- All required CI checks must pass before merge. A maintainer reviews contributions. Keep an open pull request up to date with `main`, and answer review comments before merge.
 - Check packaging with `npm pack --json` or `npm run test:package` when `files` or package metadata changes. Inspect the packed file list and test a clean install.
 - Do not commit `.agent-qa/` state, generated packs, logs, or local configuration.
 - Do not include real prompts, keys, screenshots from private apps, or machine-specific paths.
-- Changes that affect users belong in [CHANGELOG.md](CHANGELOG.md).
+- Changes that affect users belong in [CHANGELOG.md](CHANGELOG.md). Follow the rules in [RELEASING.md](RELEASING.md) for versions and releases.
+- Veriqo 0.1.0 is not yet published on npm. Maintainers follow [RELEASING.md](RELEASING.md) when they prepare the first release. Contributors do not create tags, GitHub Releases, or npm publications.
 
 ## License
 

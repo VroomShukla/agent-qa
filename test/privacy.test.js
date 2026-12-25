@@ -342,6 +342,10 @@ test("documentation, examples, and contributor files contain no personal markers
     join(repoRoot, "README.md"),
     join(repoRoot, "CONTRIBUTING.md"),
     join(repoRoot, "CHANGELOG.md"),
+    join(repoRoot, "SECURITY.md"),
+    join(repoRoot, "SUPPORT.md"),
+    join(repoRoot, "CODE_OF_CONDUCT.md"),
+    join(repoRoot, "RELEASING.md"),
     ...(await collectTextFiles(join(repoRoot, "docs"))),
     ...(await collectTextFiles(join(repoRoot, "examples"))),
   ];

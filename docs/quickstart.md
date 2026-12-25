@@ -15,7 +15,9 @@ This guide takes you from an empty setup to a first verification result. It uses
 
 ## 1. Install Veriqo
 
-Install the package globally, then continue with `veriqo` commands:
+**Release status:** `veriqo@0.1.0` is not yet published on npm. The install and `npx` commands below apply after the first npm release. Until then, run from a source checkout with `npm run veriqo -- --help` (see [Contributing](../CONTRIBUTING.md#development-setup)).
+
+After the npm release, install the package globally, then continue with `veriqo` commands:
 
 ```sh
 npm install --global veriqo
@@ -30,7 +32,7 @@ npx veriqo init
 
 The steps below use `veriqo`. If you did not install globally, replace `veriqo` with `npx veriqo` in each command. For example, run `npx veriqo setup --agent "Claude Code" --enable-prompt-capture` in step 2.
 
-From a local source checkout, you can also run:
+From a local source checkout, run:
 
 ```sh
 npm run veriqo -- --help
