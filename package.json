@@ -16,7 +16,11 @@
     "docs/",
     "examples/",
     "CONTRIBUTING.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "SUPPORT.md",
+    "CODE_OF_CONDUCT.md",
+    "RELEASING.md"
   ],
   "scripts": {
     "start": "node ./bin/agent-qa.js",
@@ -30,11 +34,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/VroomShukla/agent-qa.git"
+    "url": "git+https://github.com/VroomShukla/veriqo.git"
   },
-  "homepage": "https://github.com/VroomShukla/agent-qa#readme",
+  "homepage": "https://github.com/VroomShukla/veriqo#readme",
   "bugs": {
-    "url": "https://github.com/VroomShukla/agent-qa/issues"
+    "url": "https://github.com/VroomShukla/veriqo/issues"
   },
   "keywords": [
     "veriqo",

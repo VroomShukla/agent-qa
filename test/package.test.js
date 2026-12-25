@@ -218,19 +218,25 @@ test("package metadata and public files use Veriqo branding", async () => {
     "examples/",
     "CONTRIBUTING.md",
     "CHANGELOG.md",
+    "SECURITY.md",
+    "SUPPORT.md",
+    "CODE_OF_CONDUCT.md",
+    "RELEASING.md",
   ]) {
     assert.equal(repoPackage.files.includes(required), true, `files must include ${required}`);
   }
   assert.equal(repoPackage.engines.node, ">=24");
   assert.equal(repoPackage.license, "MIT");
-  assert.equal(repoPackage.repository.url, "git+https://github.com/VroomShukla/agent-qa.git");
-  assert.equal(repoPackage.homepage, "https://github.com/VroomShukla/agent-qa#readme");
-  assert.equal(repoPackage.bugs.url, "https://github.com/VroomShukla/agent-qa/issues");
+  assert.equal(repoPackage.repository.url, "git+https://github.com/VroomShukla/veriqo.git");
+  assert.equal(repoPackage.homepage, "https://github.com/VroomShukla/veriqo#readme");
+  assert.equal(repoPackage.bugs.url, "https://github.com/VroomShukla/veriqo/issues");
   assert.equal(repoPackage.keywords.includes("veriqo"), true);
 
   const lock = JSON.parse(await readFile(join(repoRoot, "package-lock.json"), "utf8"));
   assert.equal(lock.name, "veriqo");
+  assert.equal(lock.version, repoPackage.version);
   assert.equal(lock.packages[""].name, "veriqo");
+  assert.equal(lock.packages[""].version, repoPackage.version);
   assert.equal(lock.packages[""].engines.node, ">=24");
   assert.deepEqual(lock.packages[""].bin, { veriqo: binSourcePath });
 
@@ -309,6 +315,10 @@ test("packed archive validates contents and installs in a clean project prefix",
     "README.md",
     "CONTRIBUTING.md",
     "CHANGELOG.md",
+    "SECURITY.md",
+    "SUPPORT.md",
+    "CODE_OF_CONDUCT.md",
+    "RELEASING.md",
     "package.json",
     binSourcePath,
     "scripts/check-syntax.js",
@@ -335,6 +345,10 @@ test("packed archive validates contents and installs in a clean project prefix",
     "LICENSE",
     "CONTRIBUTING.md",
     "CHANGELOG.md",
+    "SECURITY.md",
+    "SUPPORT.md",
+    "CODE_OF_CONDUCT.md",
+    "RELEASING.md",
   ]);
   const forbiddenPrefixes = [
     "test/",
@@ -426,7 +440,16 @@ test("packed archive validates contents and installs in a clean project prefix",
     [],
     `Packed archive contains sensitive content:\n${archivePrivacyHits.join("\n")}`,
   );
-  for (const required of ["README.md", "CONTRIBUTING.md", "CHANGELOG.md", "package.json"]) {
+  for (const required of [
+    "README.md",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "SUPPORT.md",
+    "CODE_OF_CONDUCT.md",
+    "RELEASING.md",
+    "package.json",
+  ]) {
     assert.equal(
       scannedArchivePaths.includes(required),
       true,

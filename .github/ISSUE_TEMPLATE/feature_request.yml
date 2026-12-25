@@ -1,0 +1,43 @@
+name: Feature request
+description: Suggest an improvement for Veriqo.
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the problem and the proposed change. Do not include API keys, secrets, personal data, or private project content.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What problem should Veriqo solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the change you want.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Describe other solutions or workarounds you tried.
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and impact
+      description: Which commands, agents, or workflows are affected? Note compatibility or privacy impact.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and documentation for this request.
+          required: true
+        - label: I removed secrets, private data, and machine-specific paths from this request.
+          required: true

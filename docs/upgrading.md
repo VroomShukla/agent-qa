@@ -2,6 +2,8 @@
 
 Veriqo keeps its local storage paths, task format, requirement format, plan format, run layout, and reports stable within schema version 1. Upgrading replaces the package and, when needed, refreshes generated agent hooks.
 
+**Release status:** `veriqo@0.1.0` is not yet published on npm. The update commands below apply after the first npm release. Until then, update from a source checkout (`git pull`, `npm ci`) or install a local package archive. See [Contributing](../CONTRIBUTING.md#development-setup).
+
 ## 1. Update the package
 
 Global install:

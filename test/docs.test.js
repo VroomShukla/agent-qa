@@ -20,7 +20,15 @@ import { validateBrowserRecipe } from "../src/verification/browser/recipe.js";
 
 const repoRoot = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const demoRoot = join(repoRoot, "examples", "demo-login-app");
-const markdownRoots = ["README.md", "CONTRIBUTING.md", "CHANGELOG.md"];
+const markdownRoots = [
+  "README.md",
+  "CONTRIBUTING.md",
+  "CHANGELOG.md",
+  "SECURITY.md",
+  "SUPPORT.md",
+  "CODE_OF_CONDUCT.md",
+  "RELEASING.md",
+];
 
 async function collectFiles(directory, predicate = () => true) {
   const entries = await readdir(directory, { withFileTypes: true });
@@ -1167,6 +1175,11 @@ test("installation, malformed settings, and platform examples stay consistent", 
     );
     assert.match(text, /npm install --global veriqo/, `${label} must show global install`);
     assert.match(text, /npx veriqo init|npx veriqo --version/, `${label} must show npx usage`);
+    assert.match(
+      text,
+      /not yet published on npm/i,
+      `${label} must state that Veriqo 0.1.0 is not yet published on npm`,
+    );
   }
 
   const integrations = await readFile(join(repoRoot, "docs", "integrations.md"), "utf8");
@@ -1197,6 +1210,35 @@ test("installation, malformed settings, and platform examples stay consistent", 
     /```powershell\r?\n\(Get-Content prompt\.txt -Raw\)\.TrimEnd\(\) \| veriqo tasks add --agent "My Custom Agent" --session manual-demo\r?\n```/,
   );
   assert.match(manualAgent, /<` is not a redirection operator/);
+});
+
+test("package version, lockfile, changelog, and release status stay aligned", async () => {
+  const pkg = JSON.parse(await readFile(join(repoRoot, "package.json"), "utf8"));
+  const lock = JSON.parse(await readFile(join(repoRoot, "package-lock.json"), "utf8"));
+  const changelog = await readFile(join(repoRoot, "CHANGELOG.md"), "utf8");
+
+  assert.equal(lock.version, pkg.version);
+  assert.equal(lock.packages[""].version, pkg.version);
+
+  const versionPattern = pkg.version.replaceAll(".", "\\.");
+  assert.match(
+    changelog,
+    new RegExp(`^## ${versionPattern} - (?:Unreleased|\\d{4}-\\d{2}-\\d{2})$`, "m"),
+    "CHANGELOG.md must have a version heading for the package version",
+  );
+  const versionHeadings = [
+    ...changelog.matchAll(/^## (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?) - .+$/gm),
+  ];
+  assert.equal(
+    versionHeadings.filter((match) => match[1] === pkg.version).length,
+    1,
+    "CHANGELOG.md must have exactly one heading for the current package version",
+  );
+  assert.match(
+    changelog,
+    /not yet[^.\n]*published on npm/i,
+    "CHANGELOG.md must not imply that the current version is published on npm",
+  );
 });
 
 test("documentation pages do not contain known contradictory or stale claims", async () => {
