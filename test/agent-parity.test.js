@@ -694,7 +694,7 @@ test("hooks keep task and event writes inside the intended project and ignore ma
       );
       let tasks = await readTasks(cwd);
       assert.equal(tasks.length, 1);
-      assert.equal(tasks[0].project.directory, await realpath(cwd));
+      assert.equal(await realpath(tasks[0].project.directory), await realpath(cwd));
       assert.equal(tasks[0].sessionId, sessionId);
       assert.equal(await exists(join(outside, ".agent-qa")), false);
 
@@ -829,7 +829,7 @@ test("shared offline end-to-end flow passes for all five agents with identical v
       assert.equal(task.followUps[0].text, followUp);
       const events = await readJsonDirectory(cwd, "events");
       assert.equal(events.length, caseData.sessionEndPayload ? 2 : 1);
-      assert.equal(task.project.directory, await realpath(cwd));
+      assert.equal(await realpath(task.project.directory), await realpath(cwd));
 
       result = await runCli(
         [

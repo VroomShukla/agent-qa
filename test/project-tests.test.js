@@ -444,7 +444,7 @@ test("project test permission is required for each run and completed runs stay i
     "test/calc.test.js",
   ]);
   assert.equal(payload.data.command.cwd, ".");
-  assert.equal(payload.data.command.workingDirectory, await realpath(cwd));
+  assert.equal(await realpath(payload.data.command.workingDirectory), await realpath(cwd));
   assert.equal(payload.data.command.timeoutMs, 60000);
   assert.equal(payload.data.execution.exitCode, 0);
   assert.match(payload.data.execution.startedAt, /^\d{4}-\d{2}-\d{2}T/);

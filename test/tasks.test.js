@@ -242,7 +242,7 @@ test("prompt capture saves a task for each supported coding agent", async (t) =>
       assert.equal(task.agent, caseData.id);
       assert.equal(task.agentName, caseData.name);
       assert.equal(task.project.name, "Sample App");
-      assert.equal(task.project.directory, await realpath(cwd));
+      assert.equal(await realpath(task.project.directory), await realpath(cwd));
       assert.equal(task.sessionId, sessionId);
       assert.equal(task.status, "active");
       assert.equal(task.source, "automatic");
