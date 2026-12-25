@@ -1,6 +1,13 @@
-import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { readProjectConfig } from "../config.js";
+import {
+  ensureSafeDirectory,
+  isStorageSafetyError,
+  readStorageDirectory,
+  readStorageFile,
+  removeDirectorySafe,
+  writeFileAtomic,
+} from "../storage/safe-storage.js";
 import { RequirementsError } from "../requirements/errors.js";
 import {
   computeRequirementSetHash,
@@ -88,9 +95,10 @@ function toIso(now) {
   return (value instanceof Date ? value : new Date(value)).toISOString();
 }
 
-async function pathExists(path) {
+async function storagePathExists(cwd, targetPath, { directory = false } = {}) {
   try {
-    await access(path);
+    if (directory) await readStorageDirectory(cwd, targetPath);
+    else await readStorageFile(cwd, targetPath);
     return true;
   } catch (error) {
     if (error.code === "ENOENT") return false;
@@ -129,7 +137,7 @@ function classifyServerFailure(code, message) {
         result: "port-in-use",
         status: "port-in-use",
         summary:
-          "Browser checks were not run because the configured local base URL is already in use by another process. Agent QA did not start or stop that process. Use browser.server.mode \"existing\" for a manually started server, or choose a free local port.",
+          "Browser checks were not run because the configured local base URL is already in use by another process. Veriqo did not start or stop that process. Use browser.server.mode \"existing\" for a manually started server, or choose a free local port.",
       };
     case "SERVER_READINESS_TIMEOUT":
       return {
@@ -182,7 +190,7 @@ function classifyServerFailure(code, message) {
 function buildDevelopmentServerSummary(result, record) {
   switch (result) {
     case "ready":
-      return "Development server started, became ready, and was stopped by Agent QA.";
+      return "Development server started, became ready, and was stopped by Veriqo.";
     case "permission-denied":
       return "Development server was not started because permission was denied.";
     case "not-configured":
@@ -192,7 +200,7 @@ function buildDevelopmentServerSummary(result, record) {
     case "executable-not-found":
       return "Development server was not started because the executable was not found on PATH.";
     case "port-in-use":
-      return "Development server was not started because the local base URL is already in use by another process. Agent QA did not stop that process.";
+      return "Development server was not started because the local base URL is already in use by another process. Veriqo did not stop that process.";
     case "timeout":
       return "Development server did not become ready before the readiness timeout.";
     case "exited-early":
@@ -200,19 +208,24 @@ function buildDevelopmentServerSummary(result, record) {
     case "start-failed":
       return "Development server process could not start.";
     case "cleanup-failed":
-      return "Development server started and became ready, but Agent QA could not confirm that it stopped the process tree it started.";
+      return "Development server started and became ready, but Veriqo could not confirm that it stopped the process tree it started.";
     case "exited-unexpectedly":
-      return "Development server exited after it became ready and before Agent QA stopped it.";
+      return "Development server exited after it became ready and before Veriqo stopped it.";
     default:
       return record?.error?.message ?? "Development server lifecycle recorded.";
   }
 }
 
 async function requireInitialized(cwd) {
-  const config = await readProjectConfig(cwd);
+  let config;
+  try {
+    config = await readProjectConfig(cwd);
+  } catch (error) {
+    throw new VerificationError(error.message, "CONFIG_READ_FAILED");
+  }
   if (!config) {
     throw new VerificationError(
-      "Agent QA is not initialized in this project. Run 'agent-qa init' first.",
+      "Veriqo is not initialized in this project. Run 'veriqo init' first.",
       "NOT_INITIALIZED",
     );
   }
@@ -254,8 +267,11 @@ async function loadSourceRunForReuse({
 
   let sourceSnapshotText;
   try {
-    sourceSnapshotText = await readFile(runSnapshotPath(cwd, sourceRunId), "utf8");
+    sourceSnapshotText = await readStorageFile(cwd, runSnapshotPath(cwd, sourceRunId), {
+      encoding: "utf8",
+    });
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     throw new VerificationError(
       `Could not read the requirement snapshot for source run ${sourceRunId}: ${error.code ?? "read error"}`,
       "SOURCE_SNAPSHOT_READ_FAILED",
@@ -302,7 +318,7 @@ async function loadSourceRunForReuse({
     sourceRequirementSet.contentHash !== latestSnapshot.contentHash
   ) {
     throw new VerificationError(
-      `Source run ${sourceRunId} used requirement set v${sourceRequirementSet.version}, but the latest approved requirement set is v${latestSnapshot.version}. Only a source run with the latest approved requirements can be reused. Create a new plan with 'agent-qa verify plan ${taskId}'.`,
+      `Source run ${sourceRunId} used requirement set v${sourceRequirementSet.version}, but the latest approved requirement set is v${latestSnapshot.version}. Only a source run with the latest approved requirements can be reused. Create a new plan with 'veriqo verify plan ${taskId}'.`,
       "SOURCE_REQUIREMENTS_INCOMPATIBLE",
     );
   }
@@ -355,13 +371,14 @@ async function collectReuseWorkspaceChanges({ cwd, sourceRun }) {
   try {
     contextResult = await readRunContext(cwd, sourceRun.id);
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     return unavailableWorkspaceChanges(
       `The source run workspace context could not be read (${error.message}).`,
     );
   }
   if (!contextResult) {
     return unavailableWorkspaceChanges(
-      "The source run has no workspace context file. It may have been created by an older Agent QA version.",
+      "The source run has no workspace context file. It may have been created by an older Veriqo version.",
     );
   }
   if (
@@ -369,7 +386,7 @@ async function collectReuseWorkspaceChanges({ cwd, sourceRun }) {
     !/^[a-f0-9]{64}$/.test(sourceRun.contextHash)
   ) {
     return unavailableWorkspaceChanges(
-      "The source run has no workspace context hash. It may have been created by an older Agent QA version.",
+      "The source run has no workspace context hash. It may have been created by an older Veriqo version.",
     );
   }
   if (computeRequirementSetHash(contextResult.text) !== sourceRun.contextHash) {
@@ -399,7 +416,7 @@ export async function createVerificationPlan({
   const projectConfig = config ?? (await requireInitialized(cwd));
   if (!projectConfig) {
     throw new VerificationError(
-      "Agent QA is not initialized in this project. Run 'agent-qa init' first.",
+      "Veriqo is not initialized in this project. Run 'veriqo init' first.",
       "NOT_INITIALIZED",
     );
   }
@@ -460,8 +477,8 @@ export async function createVerificationPlan({
 
   const directory = await createRunDirectory(cwd, runId);
   try {
-    await writeTextExclusive(runSnapshotPath(cwd, runId), snapshot.rawText);
-    await writeJsonExclusive(runPlanPath(cwd, runId), plan);
+    await writeTextExclusive(cwd, runSnapshotPath(cwd, runId), snapshot.rawText);
+    await writeJsonExclusive(cwd, runPlanPath(cwd, runId), plan);
     const run = {
       schemaVersion: VERIFICATION_SCHEMA_VERSION,
       id: runId,
@@ -495,7 +512,7 @@ export async function createVerificationPlan({
       overallResult: null,
       summary: null,
     };
-    await writeJsonExclusive(runFilePath(cwd, runId), run);
+    await writeJsonExclusive(cwd, runFilePath(cwd, runId), run);
     return {
       run,
       plan,
@@ -506,7 +523,7 @@ export async function createVerificationPlan({
       runFilePath: runFilePath(cwd, runId),
     };
   } catch (error) {
-    await rm(directory, { recursive: true, force: true }).catch(() => {});
+    await removeDirectorySafe(cwd, directory).catch(() => {});
     throw error;
   }
 }
@@ -524,15 +541,18 @@ export async function mapProjectTest({
   const run = await readVerificationRun(cwd, runId);
   if (run.status !== VERIFICATION_RUN_STATUS.PLANNED) {
     throw new VerificationError(
-      `Verification run ${runId} cannot be edited because it is ${run.status}. Only planned runs can be edited. Create a new plan with 'agent-qa verify plan ${run.taskId}'.`,
+      `Verification run ${runId} cannot be edited because it is ${run.status}. Only planned runs can be edited. Create a new plan with 'veriqo verify plan ${run.taskId}'.`,
       "RUN_NOT_EDITABLE",
     );
   }
 
   let snapshotText;
   try {
-    snapshotText = await readFile(runSnapshotPath(cwd, runId), "utf8");
+    snapshotText = await readStorageFile(cwd, runSnapshotPath(cwd, runId), {
+      encoding: "utf8",
+    });
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     throw new VerificationError(
       `Could not read the requirement snapshot for run ${runId}: ${error.code ?? "read error"}`,
       "SNAPSHOT_READ_FAILED",
@@ -579,7 +599,7 @@ export async function mapProjectTest({
   const catalogEntry = catalog.find((entry) => entry?.id === testId);
   if (!catalogEntry) {
     throw new VerificationError(
-      `Test ID not found in the plan test catalog: ${testId}. Use 'agent-qa verify discover' or read the plan testCatalog.`,
+      `Test ID not found in the plan test catalog: ${testId}. Use 'veriqo verify discover' or read the plan testCatalog.`,
       "TEST_NOT_IN_CATALOG",
     );
   }
@@ -657,7 +677,7 @@ export async function mapProjectTest({
       "PLAN_INVALID",
     );
   }
-  await writeFile(runPlanPath(cwd, runId), serializeJson(plan), "utf8");
+  await writeFileAtomic(cwd, runPlanPath(cwd, runId), serializeJson(plan));
   return { run, plan, requirement: planRequirement, criterion, check, test: catalogEntry };
 }
 
@@ -673,15 +693,18 @@ export async function mapBrowserRecipe({
   const run = await readVerificationRun(cwd, runId);
   if (run.status !== VERIFICATION_RUN_STATUS.PLANNED) {
     throw new VerificationError(
-      `Verification run ${runId} cannot be edited because it is ${run.status}. Only planned runs can be edited. Create a new plan with 'agent-qa verify plan ${run.taskId}'.`,
+      `Verification run ${runId} cannot be edited because it is ${run.status}. Only planned runs can be edited. Create a new plan with 'veriqo verify plan ${run.taskId}'.`,
       "RUN_NOT_EDITABLE",
     );
   }
 
   let snapshotText;
   try {
-    snapshotText = await readFile(runSnapshotPath(cwd, runId), "utf8");
+    snapshotText = await readStorageFile(cwd, runSnapshotPath(cwd, runId), {
+      encoding: "utf8",
+    });
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     throw new VerificationError(
       `Could not read the requirement snapshot for run ${runId}: ${error.code ?? "read error"}`,
       "SNAPSHOT_READ_FAILED",
@@ -728,7 +751,7 @@ export async function mapBrowserRecipe({
   const browserSection = plan.browser;
   if (!browserSection || typeof browserSection !== "object" || Array.isArray(browserSection)) {
     throw new VerificationError(
-      `The plan for run ${runId} has no browser section. Create a new plan with 'agent-qa verify plan ${run.taskId}'.`,
+      `The plan for run ${runId} has no browser section. Create a new plan with 'veriqo verify plan ${run.taskId}'.`,
       "BROWSER_BASE_URL_REQUIRED",
     );
   }
@@ -838,7 +861,7 @@ export async function mapBrowserRecipe({
       "PLAN_INVALID",
     );
   }
-  await writeFile(runPlanPath(cwd, runId), serializeJson(plan), "utf8");
+  await writeFileAtomic(cwd, runPlanPath(cwd, runId), serializeJson(plan));
   return {
     run,
     plan,
@@ -886,7 +909,7 @@ async function confirmSnapshotApproval(cwd, run, snapshot) {
   }
   if (approval.actualHash !== run.requirementSet.contentHash) {
     throw new VerificationError(
-      `The approved requirement set changed after this plan was created. Create a new verification plan with 'agent-qa verify plan ${run.taskId}'.`,
+      `The approved requirement set changed after this plan was created. Create a new verification plan with 'veriqo verify plan ${run.taskId}'.`,
       "APPROVAL_CHANGED_AFTER_PLAN",
     );
   }
@@ -919,7 +942,7 @@ export async function executeVerificationRun({
   const run = await readVerificationRun(cwd, runId);
   if (run.status === VERIFICATION_RUN_STATUS.COMPLETED) {
     throw new VerificationError(
-      `Verification run ${runId} is already completed. It was not run again. No evidence, verdicts, reports, or timestamps were changed. Create a new plan with 'agent-qa verify plan ${run.taskId}'.`,
+      `Verification run ${runId} is already completed. It was not run again. No evidence, verdicts, reports, or timestamps were changed. Create a new plan with 'veriqo verify plan ${run.taskId}'.`,
       "RUN_ALREADY_COMPLETED",
     );
   }
@@ -930,17 +953,17 @@ export async function executeVerificationRun({
     );
   }
   const priorOutputs = [
-    evidenceDirectory(cwd, runId),
-    runEvidenceIndexPath(cwd, runId),
-    runContextPath(cwd, runId),
-    runVerdictsPath(cwd, runId),
-    runReportPath(cwd, runId, "json"),
-    runReportPath(cwd, runId, "md"),
+    { path: evidenceDirectory(cwd, runId), directory: true },
+    { path: runEvidenceIndexPath(cwd, runId) },
+    { path: runContextPath(cwd, runId) },
+    { path: runVerdictsPath(cwd, runId) },
+    { path: runReportPath(cwd, runId, "json") },
+    { path: runReportPath(cwd, runId, "md") },
   ];
-  for (const path of priorOutputs) {
-    if (await pathExists(path)) {
+  for (const output of priorOutputs) {
+    if (await storagePathExists(cwd, output.path, { directory: output.directory === true })) {
       throw new VerificationError(
-        `Verification run ${runId} already has verification outputs. It was not run again. No evidence, verdicts, reports, or timestamps were changed. Create a new plan with 'agent-qa verify plan ${run.taskId}'.`,
+        `Verification run ${runId} already has verification outputs. It was not run again. No evidence, verdicts, reports, or timestamps were changed. Create a new plan with 'veriqo verify plan ${run.taskId}'.`,
         "RUN_ALREADY_COMPLETED",
       );
     }
@@ -948,8 +971,11 @@ export async function executeVerificationRun({
 
   let snapshotText;
   try {
-    snapshotText = await readFile(runSnapshotPath(cwd, runId), "utf8");
+    snapshotText = await readStorageFile(cwd, runSnapshotPath(cwd, runId), {
+      encoding: "utf8",
+    });
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     throw new VerificationError(
       `Could not read the requirement snapshot for run ${runId}: ${error.code ?? "read error"}`,
       "SNAPSHOT_READ_FAILED",
@@ -1108,7 +1134,7 @@ export async function executeVerificationRun({
         code: "SERVER_NOT_CONFIGURED",
         message: "developmentServer.command is not configured in .agent-qa/config.json.",
         summary:
-          "Browser checks were not run because developmentServer.command is not configured in .agent-qa/config.json. Run 'agent-qa init' or edit the configuration to set a development server command.",
+          "Browser checks were not run because developmentServer.command is not configured in .agent-qa/config.json. Run 'veriqo init' or edit the configuration to set a development server command.",
       });
       serverRecord.error = { ...serverError };
     } else {
@@ -1171,7 +1197,7 @@ export async function executeVerificationRun({
             readinessUrl: baseValidation.normalized,
             readinessTimeoutMs,
             browserChecks: affectedBrowserChecks.map((entry) => ({ ...entry })),
-            stopPolicy: "Agent QA stops only the development server process tree it started.",
+            stopPolicy: "Veriqo stops only the development server process tree it started.",
           };
           let decision = { granted: false, mode: "no-handler" };
           if (typeof authorizeServer === "function") {
@@ -1543,7 +1569,7 @@ export async function executeVerificationRun({
           code: "SERVER_CLEANUP_FAILED",
           message:
             stop.error ??
-            "Agent QA could not confirm that the development server process tree stopped.",
+            "Veriqo could not confirm that the development server process tree stopped.",
         };
         if (serverRecord) {
           serverRecord.status = "stop-failed";
@@ -1552,12 +1578,12 @@ export async function executeVerificationRun({
         }
       } else if (serverRecord?.exitedBeforeStop === true) {
         cleanupProblem =
-          "The development server exited before Agent QA stopped it, so this criterion needs review.";
+          "The development server exited before Veriqo stopped it, so this criterion needs review.";
         serverResult = "exited-unexpectedly";
         serverError = {
           code: "SERVER_EXITED_UNEXPECTEDLY",
           message:
-            "The development server exited after it became ready and before Agent QA stopped it.",
+            "The development server exited after it became ready and before Veriqo stopped it.",
         };
         if (serverRecord) {
           serverRecord.status = "exited-unexpectedly";
@@ -1654,7 +1680,7 @@ export async function executeVerificationRun({
   };
   const safeContext = redactDeep(context);
   const contextText = serializeJson(safeContext);
-  await writeTextExclusive(runContextPath(cwd, runId), contextText);
+  await writeTextExclusive(cwd, runContextPath(cwd, runId), contextText);
   const contextHash = computeRequirementSetHash(contextText);
 
   const verdicts = requirementEvaluations.map(({ requirement, planRequirement, criteriaResults }) =>
@@ -1687,7 +1713,7 @@ export async function executeVerificationRun({
     summary,
     verdicts,
   };
-  await writeJsonExclusive(runVerdictsPath(cwd, runId), verdictsDocument);
+  await writeJsonExclusive(cwd, runVerdictsPath(cwd, runId), verdictsDocument);
 
   let coverage = null;
   const completedRunView = { ...run, status: VERIFICATION_RUN_STATUS.COMPLETED };
@@ -1709,6 +1735,7 @@ export async function executeVerificationRun({
       generatedAt: completedAt,
     });
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     coverage = computeCoverage({
       run: completedRunView,
       plan,
@@ -1722,7 +1749,7 @@ export async function executeVerificationRun({
     json: runReportPath(cwd, runId, "json"),
     markdown: runReportPath(cwd, runId, "md"),
   };
-  await mkdir(reportsDirectory(cwd), { recursive: true });
+  await ensureSafeDirectory(cwd, reportsDirectory(cwd));
   const { report, markdown } = buildVerificationReport({
     run,
     snapshot,
@@ -1735,8 +1762,8 @@ export async function executeVerificationRun({
     coverage,
     generatedAt: completedAt,
   });
-  await writeTextExclusive(reportPaths.json, serializeJson(report));
-  await writeTextExclusive(reportPaths.markdown, `${markdown}\n`);
+  await writeTextExclusive(cwd, reportPaths.json, serializeJson(report));
+  await writeTextExclusive(cwd, reportPaths.markdown, `${markdown}\n`);
 
   const completedRun = {
     ...run,
@@ -1756,7 +1783,7 @@ export async function executeVerificationRun({
     overallResult,
     summary,
   };
-  await writeFile(runFilePath(cwd, runId), serializeJson(completedRun), "utf8");
+  await writeFileAtomic(cwd, runFilePath(cwd, runId), serializeJson(completedRun));
 
   return {
     run: completedRun,

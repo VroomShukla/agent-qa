@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import claudeCodeAdapter from "../src/integrations/adapters/claude-code.js";
@@ -242,7 +242,7 @@ test("prompt capture saves a task for each supported coding agent", async (t) =>
       assert.equal(task.agent, caseData.id);
       assert.equal(task.agentName, caseData.name);
       assert.equal(task.project.name, "Sample App");
-      assert.equal(task.project.directory, resolve(cwd));
+      assert.equal(await realpath(task.project.directory), await realpath(cwd));
       assert.equal(task.sessionId, sessionId);
       assert.equal(task.status, "active");
       assert.equal(task.source, "automatic");
@@ -477,7 +477,7 @@ test("manual tasks add works as a fallback and keeps manual follow-ups in one ta
 
   const missingShow = execute(["tasks", "show", "task-does-not-exist"], cwd);
   assert.equal(missingShow.status, 1);
-  assert.match(missingShow.stdout, /Task not found/);
+  assert.match(missingShow.stderr, /Task not found/);
   const unknown = execute(["tasks", "bogus"], cwd);
   assert.equal(unknown.status, 1);
   assert.match(unknown.stderr, /Unknown tasks command or option/);
@@ -487,11 +487,11 @@ test("tasks commands require an initialized project", async (t) => {
   const cwd = await tempProject(t);
   const status = execute(["tasks", "status"], cwd);
   assert.equal(status.status, 1);
-  assert.match(status.stdout, /not initialized/i);
+  assert.match(status.stderr, /not initialized/i);
 
   const enable = execute(["tasks", "enable"], cwd);
   assert.equal(enable.status, 1);
-  assert.match(enable.stdout, /not initialized/i);
+  assert.match(enable.stderr, /not initialized/i);
 });
 
 test("task and event data are ignored by git", async () => {

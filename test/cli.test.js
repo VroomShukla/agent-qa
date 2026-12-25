@@ -15,8 +15,9 @@ test("shows help with --help", () => {
   const result = execute(["--help"]);
 
   assert.equal(result.status, 0);
-  assert.match(result.stdout, /Usage: agent-qa/);
+  assert.match(result.stdout, /Usage: veriqo/);
   assert.match(result.stdout, /--version/);
+  assert.doesNotMatch(result.stdout, /Usage: agent-qa/);
 });
 
 test("shows the package version with --version", () => {

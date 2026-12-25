@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import {
+  createDirectoryExclusive,
+  ensureSafeDirectory,
+  isStorageSafetyError,
+  readStorageFile,
+  writeFileExclusive,
+} from "../storage/safe-storage.js";
 import { VERIFICATION_SCHEMA_VERSION } from "./constants.js";
 import { VerificationError } from "./errors.js";
 import { redactDeep } from "./redact.js";
@@ -24,10 +30,10 @@ export function evidenceDirectory(cwd, runId) {
 
 export async function createEvidenceStore({ cwd, runId, now = () => new Date() }) {
   const base = evidenceBaseDirectory(cwd);
-  await mkdir(base, { recursive: true });
+  await ensureSafeDirectory(cwd, base);
   const directory = join(base, runId);
   try {
-    await mkdir(directory);
+    await createDirectoryExclusive(cwd, directory);
   } catch (error) {
     if (error.code === "EEXIST") {
       throw new VerificationError(
@@ -63,7 +69,7 @@ export async function createEvidenceStore({ cwd, runId, now = () => new Date() }
       });
       const text = serializeJson(payload);
       const path = join(directory, fileName);
-      await writeTextExclusive(path, text);
+      await writeTextExclusive(cwd, path, text);
       const contentHash = sha256Text(text);
       const item = {
         id,
@@ -121,7 +127,7 @@ export async function createEvidenceStore({ cwd, runId, now = () => new Date() }
       const fileName = `artifact-${padNumber(number)}.${extension}`;
       const createdAt = (typeof now === "function" ? now() : new Date()).toISOString();
       const path = join(directory, fileName);
-      await writeFile(path, buffer, { flag: "wx" });
+      await writeFileExclusive(cwd, path, buffer);
       const contentHash = sha256Buffer(buffer);
       const item = {
         id,
@@ -148,7 +154,7 @@ export async function createEvidenceStore({ cwd, runId, now = () => new Date() }
         createdAt,
         items,
       });
-      await writeJsonExclusive(join(directory, "index.json"), index);
+      await writeJsonExclusive(cwd, join(directory, "index.json"), index);
       return index;
     },
     bundle() {
@@ -185,8 +191,9 @@ export async function verifyEvidenceIntegrity(cwd, runId) {
   const indexPath = join(evidenceDirectory(cwd, runId), "index.json");
   let indexText;
   try {
-    indexText = await readFile(indexPath, "utf8");
+    indexText = await readStorageFile(cwd, indexPath, { encoding: "utf8" });
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     return {
       valid: false,
       errors: [`Could not read evidence index for run ${runId}: ${error.code ?? error.message}`],
@@ -245,8 +252,9 @@ export async function verifyEvidenceIntegrity(cwd, runId) {
       }
       let buffer;
       try {
-        buffer = await readFile(join(evidenceDirectory(cwd, runId), item.file));
+        buffer = await readStorageFile(cwd, join(evidenceDirectory(cwd, runId), item.file));
       } catch (error) {
+        if (isStorageSafetyError(error)) throw error;
         errors.push(`Evidence file ${item.file} could not be read: ${error.code ?? "read error"}.`);
         continue;
       }
@@ -272,8 +280,11 @@ export async function verifyEvidenceIntegrity(cwd, runId) {
     }
     let text;
     try {
-      text = await readFile(join(evidenceDirectory(cwd, runId), item.file), "utf8");
+      text = await readStorageFile(cwd, join(evidenceDirectory(cwd, runId), item.file), {
+        encoding: "utf8",
+      });
     } catch (error) {
+      if (isStorageSafetyError(error)) throw error;
       errors.push(`Evidence file ${item.file} could not be read: ${error.code ?? "read error"}.`);
       continue;
     }

@@ -1,7 +1,13 @@
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
 import { basename, join, resolve } from "node:path";
+import {
+  isStorageSafetyError,
+  readStorageDirectory,
+  readStorageFile,
+  withStorageLock,
+  writeFileAtomic,
+  writeFileExclusive,
+} from "../storage/safe-storage.js";
 
 export const TASK_SCHEMA_VERSION = 1;
 
@@ -13,57 +19,28 @@ export const TASK_STATUS = Object.freeze({
 
 const ASSOCIATED_EVENT_TYPES = new Set(["agent.turn-end", "session.end"]);
 
-function sleep(ms) {
-  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
-}
-
 export function tasksDirectory(cwd) {
   return join(cwd, ".agent-qa", "tasks");
 }
 
 export function isValidTaskId(id) {
-  return typeof id === "string" && /^[A-Za-z0-9._-]+$/.test(id) && !id.includes("..");
+  return (
+    typeof id === "string" &&
+    /^[A-Za-z0-9._-]+$/.test(id) &&
+    !id.includes("..") &&
+    !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(id)
+  );
 }
 
-export async function withTaskLock(cwd, action) {
-  const key = createHash("sha256").update(resolve(cwd)).digest("hex").slice(0, 16);
-  const lockPath = join(tmpdir(), `agent-qa-task-${key}.lock`);
-  let handle = null;
-
-  for (let attempt = 0; attempt < 120; attempt += 1) {
-    try {
-      handle = await open(lockPath, "wx");
-      await handle.writeFile(String(process.pid));
-      break;
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      try {
-        const info = await stat(lockPath);
-        if (Date.now() - info.mtimeMs > 5000) await rm(lockPath, { force: true });
-      } catch {
-        // The lock disappeared between checks. Try again.
-      }
-      await sleep(25);
-    }
-  }
-
-  if (!handle) {
-    throw new Error("Timed out waiting to update task storage.");
-  }
-
-  try {
-    return await action();
-  } finally {
-    await handle.close().catch(() => {});
-    await rm(lockPath, { force: true }).catch(() => {});
-  }
+export async function withTaskLock(cwd, action, options = {}) {
+  return withStorageLock(cwd, action, options);
 }
 
 async function loadTaskEntries(cwd) {
   const directory = tasksDirectory(cwd);
   let files;
   try {
-    files = await readdir(directory);
+    files = await readStorageDirectory(cwd, directory);
   } catch (error) {
     if (error.code === "ENOENT") return [];
     throw error;
@@ -73,11 +50,19 @@ async function loadTaskEntries(cwd) {
   for (const file of files) {
     if (!file.endsWith(".json") || file.startsWith(".")) continue;
     try {
-      const task = JSON.parse(await readFile(join(directory, file), "utf8"));
-      if (task && typeof task === "object" && typeof task.id === "string") {
+      const task = JSON.parse(
+        await readStorageFile(cwd, join(directory, file), { encoding: "utf8" }),
+      );
+      if (
+        task &&
+        typeof task === "object" &&
+        isValidTaskId(task.id) &&
+        file === `${task.id}.json`
+      ) {
         entries.push({ file, task });
       }
-    } catch {
+    } catch (error) {
+      if (isStorageSafetyError(error)) throw error;
       // Skip unreadable task files so one bad file does not break the list.
     }
   }
@@ -92,20 +77,32 @@ export async function listTasks(cwd) {
 }
 
 async function saveTask(cwd, task) {
-  const directory = tasksDirectory(cwd);
-  await mkdir(directory, { recursive: true });
+  if (!isValidTaskId(task?.id)) {
+    const error = new Error(`Invalid task ID: ${String(task?.id)}`);
+    error.code = "INVALID_TASK_ID";
+    throw error;
+  }
+  const root = resolve(cwd);
+  const directory = tasksDirectory(root);
   const path = join(directory, `${task.id}.json`);
-  await writeFile(path, `${JSON.stringify(task, null, 2)}\n`, "utf8");
+  await writeFileAtomic(root, path, `${JSON.stringify(task, null, 2)}\n`, {
+    boundaryPath: directory,
+  });
   return path;
 }
 
 export async function readTask(cwd, id) {
   if (!isValidTaskId(id)) return null;
   try {
-    const task = JSON.parse(await readFile(join(tasksDirectory(cwd), `${id}.json`), "utf8"));
-    return task && typeof task === "object" ? task : null;
+    const task = JSON.parse(
+      await readStorageFile(cwd, join(tasksDirectory(cwd), `${id}.json`), {
+        encoding: "utf8",
+      }),
+    );
+    return task && typeof task === "object" && task.id === id ? task : null;
   } catch (error) {
     if (error.code === "ENOENT") return null;
+    if (isStorageSafetyError(error)) throw error;
     throw new Error(`Could not read task ${id}: ${error.message}`);
   }
 }
@@ -173,7 +170,7 @@ export async function recordPrompt(
       }
 
       const lastPrompt = followUps.at(-1) ?? task.originalPrompt;
-      if (!dedupeKey && task.status === TASK_STATUS.ACTIVE && lastPrompt?.text === prompt) {
+      if (!dedupeKey && task.status !== TASK_STATUS.SESSION_ENDED && lastPrompt?.text === prompt) {
         return { task, added: false, duplicate: true, original: false };
       }
 
@@ -184,6 +181,29 @@ export async function recordPrompt(
       task.updatedAt = timestamp;
       await saveTask(cwd, task);
       return { task, added: true, duplicate: false, original: false };
+    }
+
+    if (!sessionId && !dedupeKey) {
+      const duplicateOriginal = tasks
+        .filter(
+          (candidate) =>
+            candidate.agent === agent &&
+            (candidate.sessionId === null || candidate.sessionId === undefined) &&
+            candidate.status !== TASK_STATUS.SESSION_ENDED,
+        )
+        .filter((candidate) => {
+          const followUps = Array.isArray(candidate.followUps) ? candidate.followUps : [];
+          const latest = followUps.at(-1) ?? candidate.originalPrompt;
+          return latest?.text === prompt;
+        })
+        .sort((left, right) =>
+          String(right.updatedAt ?? right.createdAt ?? "").localeCompare(
+            String(left.updatedAt ?? left.createdAt ?? ""),
+          ),
+        )[0];
+      if (duplicateOriginal) {
+        return { task: duplicateOriginal, added: false, duplicate: true, original: false };
+      }
     }
 
     const projectName =
@@ -215,28 +235,114 @@ export async function recordPrompt(
   });
 }
 
-export async function associateEventWithTask(cwd, event) {
+async function linkEventToTask(cwd, task, event, eventFile) {
+  const timestamp = typeof event.timestamp === "string" ? event.timestamp : new Date().toISOString();
+  const hookEvent =
+    event.details && typeof event.details === "object" && typeof event.details.hookEvent === "string"
+      ? event.details.hookEvent
+      : null;
+  const events = Array.isArray(task.events) ? task.events : [];
+  let changed = false;
+  let entryIndex = events.findIndex((entry) => entry && entry.eventFile === eventFile);
+  if (entryIndex === -1) {
+    entryIndex = events.findIndex(
+      (entry) =>
+        entry &&
+        !entry.eventFile &&
+        entry.type === event.type &&
+        entry.timestamp === timestamp &&
+        (entry.hookEvent ?? null) === hookEvent,
+    );
+    if (entryIndex >= 0) {
+      events[entryIndex] = { ...events[entryIndex], eventFile };
+      changed = true;
+    } else {
+      events.push({ type: event.type, timestamp, hookEvent, eventFile });
+      changed = true;
+    }
+  }
+  if (!changed) return false;
+  task.events = events;
+  task.status = event.type === "session.end" ? TASK_STATUS.SESSION_ENDED : TASK_STATUS.WAITING;
+  task.updatedAt = timestamp;
+  await saveTask(cwd, task);
+  return true;
+}
+
+export async function associateEventWithTask(cwd, event, options = {}) {
+  const eventFilePath = typeof options.eventFilePath === "string" ? options.eventFilePath : null;
   if (!event || typeof event !== "object") return null;
-  if (!ASSOCIATED_EVENT_TYPES.has(event.type)) return null;
-  if (!event.agent || !event.sessionId) return null;
+  const canAssociate =
+    ASSOCIATED_EVENT_TYPES.has(event.type) && Boolean(event.agent) && Boolean(event.sessionId);
+  if (!canAssociate && !eventFilePath) return null;
 
   return withTaskLock(cwd, async () => {
-    const entries = await loadTaskEntries(cwd);
-    const tasks = entries.map(({ task }) => task);
-    const task = findTaskForSession(tasks, event.agent, event.sessionId);
-    if (!task) return null;
+    let entries = [];
+    if (canAssociate) entries = await loadTaskEntries(cwd);
+    let task = null;
+    if (canAssociate) {
+      const tasks = entries.map(({ task: entry }) => entry);
+      task = findTaskForSession(tasks, event.agent, event.sessionId);
+    }
+    if (task) event.taskId = task.id;
 
-    event.taskId = task.id;
+    if (eventFilePath) {
+      const eventFile = basename(eventFilePath);
+      let storedEvent = event;
+      let eventAlreadyStored = false;
+      try {
+        await writeFileExclusive(cwd, eventFilePath, `${JSON.stringify(event, null, 2)}\n`);
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        eventAlreadyStored = true;
+        try {
+          storedEvent = JSON.parse(
+            await readStorageFile(cwd, eventFilePath, { encoding: "utf8" }),
+          );
+        } catch (error) {
+          if (isStorageSafetyError(error)) throw error;
+          return task?.id ?? null;
+        }
+        if (!storedEvent || typeof storedEvent !== "object" || Array.isArray(storedEvent)) {
+          return task?.id ?? null;
+        }
+        if (!task && typeof storedEvent.taskId === "string" && isValidTaskId(storedEvent.taskId)) {
+          if (entries.length === 0) entries = await loadTaskEntries(cwd);
+          task = entries.map(({ task: entry }) => entry).find((entry) => entry.id === storedEvent.taskId) ?? null;
+        }
+        if (
+          !task &&
+          ASSOCIATED_EVENT_TYPES.has(storedEvent.type) &&
+          Boolean(storedEvent.agent) &&
+          Boolean(storedEvent.sessionId)
+        ) {
+          if (entries.length === 0) entries = await loadTaskEntries(cwd);
+          task = findTaskForSession(
+            entries.map(({ task: entry }) => entry),
+            storedEvent.agent,
+            storedEvent.sessionId,
+          );
+        }
+      }
+      if (!task) return null;
+      if (storedEvent.taskId !== task.id) {
+        storedEvent = { ...storedEvent, taskId: task.id };
+        if (eventAlreadyStored) {
+          await writeFileAtomic(cwd, eventFilePath, `${JSON.stringify(storedEvent, null, 2)}\n`);
+        }
+      }
+      await linkEventToTask(cwd, task, storedEvent, eventFile);
+      return task.id;
+    }
+
+    if (!task) return null;
     const events = Array.isArray(task.events) ? task.events : [];
     const timestamp = typeof event.timestamp === "string" ? event.timestamp : new Date().toISOString();
     const hookEvent =
       event.details && typeof event.details === "object" && typeof event.details.hookEvent === "string"
         ? event.details.hookEvent
         : null;
-    const alreadyRecorded = events.some((item) => item.type === event.type && item.timestamp === timestamp);
-    if (!alreadyRecorded) {
-      events.push({ type: event.type, timestamp, hookEvent });
-    }
+    events.push({ type: event.type, timestamp, hookEvent });
     task.events = events;
     task.status = event.type === "session.end" ? TASK_STATUS.SESSION_ENDED : TASK_STATUS.WAITING;
     task.updatedAt = timestamp;
@@ -249,7 +355,7 @@ export async function associateExistingEvents(cwd) {
   const eventsDirectory = join(cwd, ".agent-qa", "events");
   let files;
   try {
-    files = await readdir(eventsDirectory);
+    files = await readStorageDirectory(cwd, eventsDirectory);
   } catch (error) {
     if (error.code === "ENOENT") return;
     throw error;
@@ -262,44 +368,33 @@ export async function associateExistingEvents(cwd) {
     const entries = await loadTaskEntries(cwd);
     if (entries.length === 0) return;
     const tasks = entries.map(({ task }) => task);
-    const changed = new Set();
+    const tasksById = new Map(tasks.map((task) => [task.id, task]));
 
-    for (const file of files) {
+    for (const file of [...files].sort()) {
       if (!file.endsWith(".json") || file.startsWith(".")) continue;
       const path = join(eventsDirectory, file);
       let event;
       try {
-        event = JSON.parse(await readFile(path, "utf8"));
-      } catch {
+        event = JSON.parse(await readStorageFile(cwd, path, { encoding: "utf8" }));
+      } catch (error) {
+        if (isStorageSafetyError(error)) throw error;
         continue;
       }
-      if (!event || typeof event !== "object" || event.taskId) continue;
+      if (!event || typeof event !== "object" || Array.isArray(event)) continue;
       if (!ASSOCIATED_EVENT_TYPES.has(event.type)) continue;
-      const task = findTaskForSession(tasks, event.agent, event.sessionId);
+      let task = null;
+      if (typeof event.taskId === "string" && isValidTaskId(event.taskId)) {
+        task = tasksById.get(event.taskId) ?? null;
+      }
+      if (!task) task = findTaskForSession(tasks, event.agent, event.sessionId);
       if (!task) continue;
 
-      event.taskId = task.id;
-      await writeFile(path, `${JSON.stringify(event, null, 2)}\n`, "utf8");
-      const taskEvents = Array.isArray(task.events) ? task.events : [];
-      const timestamp = typeof event.timestamp === "string" ? event.timestamp : null;
-      if (!taskEvents.some((item) => item.type === event.type && item.timestamp === timestamp)) {
-        taskEvents.push({
-          type: event.type,
-          timestamp,
-          hookEvent:
-            event.details && typeof event.details === "object" && typeof event.details.hookEvent === "string"
-              ? event.details.hookEvent
-              : null,
-        });
+      let storedEvent = event;
+      if (storedEvent.taskId !== task.id) {
+        storedEvent = { ...storedEvent, taskId: task.id };
+        await writeFileAtomic(cwd, path, `${JSON.stringify(storedEvent, null, 2)}\n`);
       }
-      task.events = taskEvents;
-      task.status = event.type === "session.end" ? TASK_STATUS.SESSION_ENDED : TASK_STATUS.WAITING;
-      task.updatedAt = timestamp ?? task.updatedAt;
-      changed.add(task.id);
-    }
-
-    for (const task of tasks) {
-      if (changed.has(task.id)) await saveTask(cwd, task);
+      await linkEventToTask(cwd, task, storedEvent, file);
     }
   });
 }

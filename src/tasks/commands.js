@@ -1,6 +1,20 @@
-import { mkdir } from "node:fs/promises";
+import { isHelpArg, parseCommandArgs, positionalRange } from "../cli/args.js";
+import { COMMAND_ARGUMENT_SPECS } from "../cli/command-options.js";
+import { CliError, writeJson } from "../cli/errors.js";
+import {
+  getHelpText,
+  getUsage,
+  taskAddHelpText,
+  taskDisableHelpText,
+  taskEnableHelpText,
+  taskListHelpText,
+  taskShowHelpText,
+  taskStatusHelpText,
+  tasksHelpText,
+} from "../cli/help.js";
 import { isPromptCaptureEnabled, readProjectConfig, writeProjectConfig } from "../config.js";
 import { findIntegration } from "../integrations/index.js";
+import { ensureSafeDirectory, isStorageSafetyError } from "../storage/safe-storage.js";
 import {
   associateExistingEvents,
   listTasks,
@@ -9,19 +23,7 @@ import {
   tasksDirectory,
 } from "./store.js";
 
-export const tasksHelpText = `Usage: agent-qa tasks <command>
-
-Commands:
-  enable                 Enable prompt capture for this project
-  disable                Disable prompt capture for this project
-  status                 Show prompt capture status
-  list                   List captured tasks
-  show <id>              Show the original request and follow-up instructions
-  add [--session id] [--agent name] [text]
-                         Add a prompt manually (manual fallback)
-`;
-
-const addUsage = "Usage: agent-qa tasks add [--session <id>] [--agent <name>] <prompt>";
+export { tasksHelpText };
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -33,92 +35,125 @@ function preview(text, maxLength = 80) {
   return `${singleLine.slice(0, maxLength - 3)}...`;
 }
 
-async function loadConfig(cwd, output) {
+async function loadConfig(cwd) {
   let config;
   try {
     config = await readProjectConfig(cwd);
   } catch (error) {
-    output.write(`${error.message}\n`);
-    return { code: 1, config: null };
+    throw new CliError(error.message, { code: "CONFIG_READ_FAILED", cause: error });
   }
   if (!config) {
-    output.write("Agent QA is not initialized in this project. Run 'agent-qa init' first.\n");
-    return { code: 1, config: null };
+    throw new CliError("Veriqo is not initialized in this project. Run 'veriqo init' first.", {
+      code: "NOT_INITIALIZED",
+      hint: "Run 'veriqo init' or 'veriqo setup --agent <name>' first.",
+    });
   }
-  return { code: 0, config };
+  return config;
+}
+
+function parseSimpleArgs(args, key) {
+  const { options: optionSpec, ...parseOptions } = COMMAND_ARGUMENT_SPECS[key];
+  return parseCommandArgs(args, optionSpec, { usage: getUsage(key), ...parseOptions });
 }
 
 async function runEnableCommand({ args, cwd, output }) {
-  if (args.length > 0) {
-    output.write("Usage: agent-qa tasks enable\n");
-    return 1;
+  const parsed = parseSimpleArgs(args, "tasks enable");
+  if (parsed.help) {
+    output.write(taskEnableHelpText);
+    return 0;
   }
-  const { config, code } = await loadConfig(cwd, output);
-  if (code !== 0) return code;
-
+  const config = await loadConfig(cwd);
   const current = isPlainObject(config.promptCapture) ? config.promptCapture : {};
   config.promptCapture = { ...current, enabled: true };
   await writeProjectConfig(cwd, config);
-  await mkdir(tasksDirectory(cwd), { recursive: true });
+  await ensureSafeDirectory(cwd, tasksDirectory(cwd));
+  if (parsed.options.json) {
+    writeJson(output, {
+      ok: true,
+      promptCaptureEnabled: true,
+      tasksFolder: tasksDirectory(cwd),
+    });
+    return 0;
+  }
   output.write("Prompt capture enabled.\n");
   output.write("Prompts are stored only in .agent-qa/tasks/ on this machine.\n");
   return 0;
 }
 
 async function runDisableCommand({ args, cwd, output }) {
-  if (args.length > 0) {
-    output.write("Usage: agent-qa tasks disable\n");
-    return 1;
+  const parsed = parseSimpleArgs(args, "tasks disable");
+  if (parsed.help) {
+    output.write(taskDisableHelpText);
+    return 0;
   }
-  const { config, code } = await loadConfig(cwd, output);
-  if (code !== 0) return code;
-
+  const config = await loadConfig(cwd);
   const current = isPlainObject(config.promptCapture) ? config.promptCapture : {};
   config.promptCapture = { ...current, enabled: false };
   await writeProjectConfig(cwd, config);
+  if (parsed.options.json) {
+    writeJson(output, {
+      ok: true,
+      promptCaptureEnabled: false,
+      tasksFolder: tasksDirectory(cwd),
+      tasksKept: true,
+    });
+    return 0;
+  }
   output.write("Prompt capture disabled.\n");
   output.write("Existing tasks were kept in .agent-qa/tasks/.\n");
   return 0;
 }
 
 async function runStatusCommand({ args, cwd, output }) {
-  if (args.length > 0) {
-    output.write("Usage: agent-qa tasks status\n");
-    return 1;
+  const parsed = parseSimpleArgs(args, "tasks status");
+  if (parsed.help) {
+    output.write(taskStatusHelpText);
+    return 0;
   }
-  const { config, code } = await loadConfig(cwd, output);
-  if (code !== 0) return code;
-
+  const config = await loadConfig(cwd);
   const enabled = isPromptCaptureEnabled(config);
   const tasks = await listTasks(cwd);
+  if (parsed.options.json) {
+    writeJson(output, {
+      promptCaptureEnabled: enabled,
+      tasksCount: tasks.length,
+      tasksFolder: tasksDirectory(cwd),
+    });
+    return 0;
+  }
   const lines = [
     `Prompt capture: ${enabled ? "enabled" : "disabled"}`,
     `Tasks: ${tasks.length}`,
     `Tasks folder: ${tasksDirectory(cwd)}`,
   ];
-  if (!enabled) lines.push("Run 'agent-qa tasks enable' to capture prompts.");
+  if (!enabled) lines.push("Run 'veriqo tasks enable' to capture prompts.");
   output.write(`${lines.join("\n")}\n`);
   return 0;
 }
 
 async function runListCommand({ args, cwd, output }) {
-  if (args.length > 0) {
-    output.write("Usage: agent-qa tasks list\n");
-    return 1;
+  const parsed = parseSimpleArgs(args, "tasks list");
+  if (parsed.help) {
+    output.write(taskListHelpText);
+    return 0;
   }
-  const { config, code } = await loadConfig(cwd, output);
-  if (code !== 0) return code;
-
+  const config = await loadConfig(cwd);
   try {
     await associateExistingEvents(cwd);
-  } catch {
+  } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     // Listing still works if old event files cannot be updated.
   }
   const tasks = await listTasks(cwd);
+  const enabled = isPromptCaptureEnabled(config);
+  if (parsed.options.json) {
+    writeJson(output, { promptCaptureEnabled: enabled, tasks });
+    return 0;
+  }
   if (tasks.length === 0) {
     output.write("No captured tasks.\n");
-    if (!isPromptCaptureEnabled(config)) {
-      output.write("Prompt capture is disabled. Run 'agent-qa tasks enable' to capture prompts.\n");
+    if (!enabled) {
+      output.write("Prompt capture is disabled. Run 'veriqo tasks enable' to capture prompts.\n");
     }
     return 0;
   }
@@ -134,29 +169,40 @@ async function runListCommand({ args, cwd, output }) {
     output.write(`  Preview: ${preview(task.originalPrompt?.text)}\n`);
     output.write(`  Follow-ups: ${followUps}\n`);
   }
-  if (!isPromptCaptureEnabled(config)) {
-    output.write("Prompt capture is disabled. Run 'agent-qa tasks enable' to capture new prompts.\n");
+  if (!enabled) {
+    output.write("Prompt capture is disabled. Run 'veriqo tasks enable' to capture new prompts.\n");
   }
   return 0;
 }
 
 async function runShowCommand({ args, cwd, output }) {
-  if (args.length !== 1) {
-    output.write("Usage: agent-qa tasks show <id>\n");
-    return 1;
+  const { options: optionSpec, ...parseOptions } = COMMAND_ARGUMENT_SPECS["tasks show"];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage("tasks show"),
+    ...parseOptions,
+  });
+  if (parsed.help) {
+    output.write(taskShowHelpText);
+    return 0;
   }
-  const { code } = await loadConfig(cwd, output);
-  if (code !== 0) return code;
-
+  await loadConfig(cwd);
   try {
     await associateExistingEvents(cwd);
-  } catch {
+  } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     // Showing a task still works if old event files cannot be updated.
   }
-  const task = await readTask(cwd, args[0]);
+  const taskId = parsed.positionals[0];
+  const task = await readTask(cwd, taskId);
   if (!task) {
-    output.write(`Task not found: ${args[0]}\n`);
-    return 1;
+    throw new CliError(`Task not found: ${taskId}`, {
+      code: "TASK_NOT_FOUND",
+      usage: getUsage("tasks show"),
+    });
+  }
+  if (parsed.options.json) {
+    writeJson(output, { task });
+    return 0;
   }
 
   const events = Array.isArray(task.events) ? task.events : [];
@@ -181,7 +227,11 @@ async function runShowCommand({ args, cwd, output }) {
   ]
     .filter(Boolean)
     .join(", ");
-  lines.push("", `Original prompt${originalMeta ? ` (${originalMeta})` : ""}:`, String(original.text ?? ""));
+  lines.push(
+    "",
+    `Original prompt${originalMeta ? ` (${originalMeta})` : ""}:`,
+    String(original.text ?? ""),
+  );
 
   const followUps = Array.isArray(task.followUps) ? task.followUps : [];
   if (followUps.length === 0) {
@@ -212,65 +262,37 @@ async function readStdinText(input) {
 }
 
 async function runAddCommand({ args, cwd, output, input }) {
-  const promptParts = [];
-  let sessionId = null;
-  let agentArg = null;
-
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === "--session") {
-      sessionId = args[index + 1] ?? null;
-      index += 1;
-      if (!sessionId) {
-        output.write(`${addUsage}\n`);
-        return 1;
-      }
-    } else if (arg.startsWith("--session=")) {
-      sessionId = arg.slice("--session=".length);
-      if (!sessionId) {
-        output.write(`${addUsage}\n`);
-        return 1;
-      }
-    } else if (arg === "--agent") {
-      agentArg = args[index + 1] ?? null;
-      index += 1;
-      if (!agentArg) {
-        output.write(`${addUsage}\n`);
-        return 1;
-      }
-    } else if (arg.startsWith("--agent=")) {
-      agentArg = arg.slice("--agent=".length);
-      if (!agentArg) {
-        output.write(`${addUsage}\n`);
-        return 1;
-      }
-    } else if (arg === "--") {
-      promptParts.push(...args.slice(index + 1));
-      break;
-    } else if (arg.startsWith("--")) {
-      output.write(`Unknown option for tasks add: ${arg}\n${addUsage}\n`);
-      return 1;
-    } else {
-      promptParts.push(arg);
-    }
+  const { options: optionSpec, ...parseOptions } = COMMAND_ARGUMENT_SPECS["tasks add"];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage("tasks add"),
+    ...parseOptions,
+  });
+  if (parsed.help) {
+    output.write(taskAddHelpText);
+    return 0;
   }
-
-  let prompt = promptParts.join(" ");
+  const sessionId = parsed.options.session ?? null;
+  const agentArg = parsed.options.agent ?? null;
+  let prompt = parsed.positionals.join(" ");
   if (!prompt.trim()) {
     if (input?.isTTY) {
-      output.write(`${addUsage}\n`);
-      return 1;
+      throw new CliError("A prompt is required.", {
+        code: "INVALID_ARGUMENTS",
+        hint: "Pass prompt text as an argument or pipe it on standard input.",
+        usage: getUsage("tasks add"),
+      });
     }
     prompt = (await readStdinText(input)).replace(/\r?\n$/, "");
   }
   if (!prompt.trim()) {
-    output.write(`${addUsage}\n`);
-    return 1;
+    throw new CliError("A prompt is required.", {
+      code: "INVALID_ARGUMENTS",
+      hint: "Pass prompt text as an argument or pipe it on standard input.",
+      usage: getUsage("tasks add"),
+    });
   }
 
-  const { config, code } = await loadConfig(cwd, output);
-  if (code !== 0) return code;
-
+  const config = await loadConfig(cwd);
   const configuredId =
     typeof config.codingAgent?.id === "string" && config.codingAgent.id.trim()
       ? config.codingAgent.id
@@ -292,6 +314,15 @@ async function runAddCommand({ args, cwd, output, input }) {
     config,
     source: "manual",
   });
+  if (parsed.options.json) {
+    writeJson(output, {
+      added: !result.duplicate,
+      duplicate: result.duplicate === true,
+      original: result.original === true,
+      task: result.task,
+    });
+    return 0;
+  }
   if (result.duplicate) {
     output.write(`Prompt was already saved in task ${result.task.id}.\n`);
     return 0;
@@ -302,13 +333,17 @@ async function runAddCommand({ args, cwd, output, input }) {
   return 0;
 }
 
-export async function runTasksCommand({ args = [], cwd = process.cwd(), output, input, errorOutput }) {
-  const errors = errorOutput ?? output;
-  if (args.length === 0 || args[0] === "--help" || args[0] === "-h") {
+export async function runTasksCommand({ args = [], cwd = process.cwd(), output, input }) {
+  if (args.length === 0 || (args.length === 1 && isHelpArg(args[0]))) {
     output.write(tasksHelpText);
     return 0;
   }
-
+  if (isHelpArg(args[0])) {
+    throw new CliError(`Unexpected argument: ${args[1]}`, {
+      code: "INVALID_ARGUMENTS",
+      usage: getUsage("tasks"),
+    });
+  }
   const [command, ...rest] = args;
   if (command === "enable") return runEnableCommand({ args: rest, cwd, output });
   if (command === "disable") return runDisableCommand({ args: rest, cwd, output });
@@ -317,6 +352,9 @@ export async function runTasksCommand({ args = [], cwd = process.cwd(), output, 
   if (command === "show") return runShowCommand({ args: rest, cwd, output });
   if (command === "add") return runAddCommand({ args: rest, cwd, output, input });
 
-  errors.write(`Unknown tasks command or option: ${args.join(" ")}\nRun 'agent-qa --help' to see available commands.\n`);
-  return 1;
+  throw new CliError(`Unknown tasks command or option: ${args.join(" ")}`, {
+    code: "UNKNOWN_COMMAND",
+    hint: "Run 'veriqo tasks --help' to see task commands.",
+    usage: getUsage("tasks"),
+  });
 }

@@ -357,7 +357,7 @@ export async function startDevelopmentServer({
     record.status = "port-in-use";
     fail(
       "SERVER_PORT_IN_USE",
-      `The development server was not started because ${base.normalized} is already in use by another process. Agent QA did not start or stop that process. Use browser.server.mode "existing" for a manually started server, or choose a free local port.`,
+      `The development server was not started because ${base.normalized} is already in use by another process. Veriqo did not start or stop that process. Use browser.server.mode "existing" for a manually started server, or choose a free local port.`,
     );
   }
 

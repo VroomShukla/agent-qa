@@ -1,4 +1,5 @@
 import { basename, resolve } from "node:path";
+import { validateHttpEndpoint } from "../cli/endpoints.js";
 import { readProjectConfig } from "../config.js";
 import { readTask } from "../tasks/store.js";
 import { orderedFollowUps, sourcePromptFor } from "./context.js";
@@ -329,7 +330,7 @@ function resolveRequirementSettings(config, providerOverride) {
   const raw = config?.requirementsExtraction;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new RequirementsError(
-      "Requirement extraction is not configured. Run 'agent-qa requirements configure --provider ollama --model <model>' or 'agent-qa requirements configure --provider gemini --model <model>' first.",
+      "Requirement extraction is not configured. Run 'veriqo requirements configure --provider ollama --model <model>' or 'veriqo requirements configure --provider gemini --model <model>' first.",
       "PROVIDER_NOT_CONFIGURED",
     );
   }
@@ -337,7 +338,7 @@ function resolveRequirementSettings(config, providerOverride) {
   const model = typeof raw.model === "string" ? raw.model.trim() : "";
   if (!providerId || !model) {
     throw new RequirementsError(
-      "Requirement extraction needs a provider and a model. Run 'agent-qa requirements configure --provider <provider> --model <model>' first.",
+      "Requirement extraction needs a provider and a model. Run 'veriqo requirements configure --provider <provider> --model <model>' first.",
       "PROVIDER_NOT_CONFIGURED",
     );
   }
@@ -365,6 +366,15 @@ function resolveRequirementSettings(config, providerOverride) {
     typeof providerConfig.endpoint === "string" && providerConfig.endpoint.trim()
       ? providerConfig.endpoint.trim()
       : provider.defaultEndpoint ?? null;
+  if (endpoint !== null) {
+    const validated = validateHttpEndpoint(endpoint);
+    if (validated.error) {
+      throw new RequirementsError(
+        `The requirement extraction endpoint is not valid: ${validated.error}`,
+        "INVALID_ENDPOINT",
+      );
+    }
+  }
   return { provider, settings: { provider: providerId, model, endpoint } };
 }
 
@@ -377,10 +387,17 @@ export async function generateRequirementSet({
   env = process.env,
   now = () => new Date(),
 } = {}) {
-  const projectConfig = config ?? (await readProjectConfig(cwd));
+  let projectConfig = config;
+  if (!projectConfig) {
+    try {
+      projectConfig = await readProjectConfig(cwd);
+    } catch (error) {
+      throw new RequirementsError(error.message, "CONFIG_READ_FAILED");
+    }
+  }
   if (!projectConfig) {
     throw new RequirementsError(
-      "Agent QA is not initialized in this project. Run 'agent-qa init' first.",
+      "Veriqo is not initialized in this project. Run 'veriqo init' first.",
       "NOT_INITIALIZED",
     );
   }

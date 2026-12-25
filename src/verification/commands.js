@@ -1,8 +1,12 @@
 import { createInterface } from "node:readline";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { isHelpArg, parseCommandArgs } from "../cli/args.js";
+import { COMMAND_ARGUMENT_SPECS } from "../cli/command-options.js";
+import { CliError, writeJson } from "../cli/errors.js";
+import { getHelpText, getUsage } from "../cli/help.js";
 import { readProjectConfig } from "../config.js";
-import { RequirementsError } from "../requirements/errors.js";
+import { isStorageSafetyError } from "../storage/safe-storage.js";
 import {
   BROWSER_SERVER_MODE_MANAGED,
   DEFAULT_SERVER_READINESS_TIMEOUT_MS,
@@ -39,62 +43,11 @@ import {
   runSnapshotPath,
 } from "./store.js";
 
-export const verificationHelpText = `Usage: agent-qa verify <command>
+export const verificationHelpText = getHelpText("verify");
 
-Commands:
-  plan <task-id> [--from <run-id>]
-                     Plan verification for the latest approved requirement set
-                     (optionally reuse mappings from an earlier run)
-  map <run-id> <requirement-id> <criterion-number> <test-id> [options]
-                     Map a discovered project test to one acceptance criterion
-                     Options: --timeout <ms>, --env <NAME> (repeatable)
-  browser map <run-id> <requirement-id> <criterion-number> <recipe.json> [--timeout <ms>]
-                     Map a JSON browser recipe to one acceptance criterion
-  run <run-id> [--allow-test <check-id> ...] [--allow-browser <check-id> ...] [--allow-server]
-                     Validate and run a planned verification
-  show <run-id>      Show a verification run and its verdicts
-  completion <task-id> [--json]
-                     Check whether the task is complete and its evidence is fresh (read-only)
-  discover [--json]  List project test scripts and test files (read-only)
-  author configure [--provider <name>] [--model <model>] [--endpoint <url>]
-                     Configure the AI provider and model for verification authoring
-  propose <run-id> [--include <path> ...] [--preview] [--allow-cloud]
-                     Draft reviewable verification proposals (untrusted until accepted)
-  proposals <run-id> [--json]
-                     List proposals, statuses, and history for a run
-  proposal show <run-id> <proposal-id> [--json]
-                     Inspect one proposal and its history
-  proposal accept <run-id> <proposal-id>
-                     Revalidate and accept one pending proposal into plan.json
-  proposal reject <run-id> <proposal-id> --reason <text>
-                     Reject one pending proposal and record the reason
-  coverage <run-id> [--json]
-                     Report executable criteria, proposals, manual review, and coverage gaps
-
-Authoring providers:
-  Ollama: agent-qa verify author configure --provider ollama --model <model>
-  Google Gemini: set GEMINI_API_KEY in your environment, then run:
-          agent-qa verify author configure --provider gemini --model gemini-3.5-flash-lite
-
-Methods:
-  file-inspection    Read-only checks of explicit project files
-  manual-review      A checklist for a person. It never gives PASS.
-  project-tests      Run explicitly mapped project tests after permission
-  browser            Run an approved browser recipe against a local app after permission
-                     (Playwright with Chromium). browser.server.mode is "existing" or "managed".
-
-This version does not run project code, tests, servers, or browsers without explicit permission for each check.
-Managed development servers run only the configured command from .agent-qa/config.json after permission.
-`;
-
-const MAP_USAGE =
-  "Usage: agent-qa verify map <run-id> <requirement-id> <criterion-number> <test-id> [--timeout <ms>] [--env <NAME>]\n";
-const BROWSER_MAP_USAGE =
-  "Usage: agent-qa verify browser map <run-id> <requirement-id> <criterion-number> <recipe.json> [--timeout <ms>]\n";
-const RUN_USAGE =
-  "Usage: agent-qa verify run <run-id> [--allow-test <check-id> ...] [--allow-browser <check-id> ...] [--allow-server]\n";
-const COMPLETION_USAGE = "Usage: agent-qa verify completion <task-id> [--json]\n";
-const PLAN_USAGE = "Usage: agent-qa verify plan <task-id> [--from <run-id>]\n";
+const MAP_USAGE = `Usage: ${getUsage("verify map")}\n`;
+const BROWSER_MAP_USAGE = `Usage: ${getUsage("verify browser map")}\n`;
+const RUN_USAGE = `Usage: ${getUsage("verify run")}\n`;
 
 async function requireInitialized(cwd) {
   let config;
@@ -105,7 +58,7 @@ async function requireInitialized(cwd) {
   }
   if (!config) {
     throw new VerificationError(
-      "Agent QA is not initialized in this project. Run 'agent-qa init' first.",
+      "Veriqo is not initialized in this project. Run 'veriqo init' first.",
       "NOT_INITIALIZED",
     );
   }
@@ -274,32 +227,28 @@ function printTestCatalog(lines, plan, cwd) {
 }
 
 function parseMapArgs(args) {
-  if (args.length < 4) return { error: MAP_USAGE };
-  const [runId, requirementId, criterionText, testId, ...options] = args;
+  const { options: optionSpec, ...parseOptions } = COMMAND_ARGUMENT_SPECS["verify map"];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage("verify map"),
+    ...parseOptions,
+  });
+  if (parsed.help) return parsed;
+  const [runId, requirementId, criterionText, testId] = parsed.positionals;
   if (!/^[1-9]\d*$/.test(criterionText)) {
-    return { error: "Criterion number must be a positive integer.\n" };
+    throw new CliError("Criterion number must be a positive integer.", {
+      code: "INVALID_ARGUMENTS",
+      usage: getUsage("verify map"),
+    });
   }
   let timeoutMs = null;
-  const additionalEnv = [];
-  for (let index = 0; index < options.length; index += 1) {
-    const option = options[index];
-    if (option === "--timeout") {
-      const value = options[index + 1];
-      if (!value || !/^[1-9]\d*$/.test(value)) {
-        return { error: "Usage: --timeout needs a positive integer in milliseconds.\n" };
-      }
-      timeoutMs = Number(value);
-      index += 1;
-    } else if (option === "--env") {
-      const value = options[index + 1];
-      if (!value || value.startsWith("--")) {
-        return { error: "Usage: --env needs an environment variable name.\n" };
-      }
-      additionalEnv.push(value);
-      index += 1;
-    } else {
-      return { error: MAP_USAGE };
+  if (parsed.options.timeout !== undefined) {
+    if (!/^[1-9]\d*$/.test(parsed.options.timeout)) {
+      throw new CliError("Usage: --timeout needs a positive integer in milliseconds.", {
+        code: "INVALID_ARGUMENTS",
+        usage: getUsage("verify map"),
+      });
     }
+    timeoutMs = Number(parsed.options.timeout);
   }
   return {
     runId,
@@ -307,30 +256,23 @@ function parseMapArgs(args) {
     criterionNumber: Number(criterionText),
     testId,
     timeoutMs,
-    additionalEnv,
+    additionalEnv: parsed.options.env ?? [],
+    json: parsed.options.json === true,
   };
 }
 
 function parsePlanArgs(args) {
-  let taskId = null;
-  let fromRunId = null;
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === "--from") {
-      const value = args[index + 1];
-      if (!value || value.startsWith("--") || fromRunId !== null) return { error: PLAN_USAGE };
-      fromRunId = value;
-      index += 1;
-    } else if (arg.startsWith("--")) {
-      return { error: PLAN_USAGE };
-    } else if (taskId === null) {
-      taskId = arg;
-    } else {
-      return { error: PLAN_USAGE };
-    }
-  }
-  if (!taskId) return { error: PLAN_USAGE };
-  return { taskId, fromRunId };
+  const { options: optionSpec, ...parseOptions } = COMMAND_ARGUMENT_SPECS["verify plan"];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage("verify plan"),
+    ...parseOptions,
+  });
+  if (parsed.help) return parsed;
+  return {
+    taskId: parsed.positionals[0],
+    fromRunId: parsed.options.from ?? null,
+    json: parsed.options.json === true,
+  };
 }
 
 function printReuseWorkspaceChanges(lines, changes, indent = "  ") {
@@ -412,51 +354,54 @@ function printReuseTrace(lines, plan) {
 }
 
 export function parseRunArgs(args) {
-  if (args.length === 0 || args[0].startsWith("--")) return { error: RUN_USAGE };
-  const runId = args[0];
-  const allowedTestCheckIds = new Set();
-  const allowedBrowserCheckIds = new Set();
-  let allowedServer = false;
-  for (let index = 1; index < args.length; index += 1) {
-    const option = args[index];
-    if (option === "--allow-test") {
-      const checkId = args[index + 1];
-      if (!checkId || checkId.startsWith("--")) return { error: RUN_USAGE };
-      allowedTestCheckIds.add(checkId);
-      index += 1;
-    } else if (option === "--allow-browser") {
-      const checkId = args[index + 1];
-      if (!checkId || checkId.startsWith("--")) return { error: RUN_USAGE };
-      allowedBrowserCheckIds.add(checkId);
-      index += 1;
-    } else if (option === "--allow-server") {
-      allowedServer = true;
-    } else {
-      return { error: RUN_USAGE };
-    }
+  try {
+    const { options: optionSpec, ...parseOptions } =
+      COMMAND_ARGUMENT_SPECS["verify run"];
+    const parsed = parseCommandArgs(args, optionSpec, {
+      usage: getUsage("verify run"),
+      ...parseOptions,
+    });
+    if (parsed.help) return parsed;
+    return {
+      runId: parsed.positionals[0],
+      allowedTestCheckIds: new Set(parsed.options.allowTest ?? []),
+      allowedBrowserCheckIds: new Set(parsed.options.allowBrowser ?? []),
+      allowedServer: parsed.options.allowServer === true,
+      json: parsed.options.json === true,
+    };
+  } catch (error) {
+    const message =
+      error instanceof Error && typeof error.message === "string" && error.message.trim()
+        ? error.message.trim()
+        : RUN_USAGE;
+    return { error: `${message}\n${RUN_USAGE}`, message };
   }
-  return { runId, allowedTestCheckIds, allowedBrowserCheckIds, allowedServer };
 }
 
 function parseBrowserMapArgs(args) {
-  if (args.length < 4) return { error: BROWSER_MAP_USAGE };
-  const [runId, requirementId, criterionText, recipePath, ...options] = args;
+  const { options: optionSpec, ...parseOptions } =
+    COMMAND_ARGUMENT_SPECS["verify browser map"];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage("verify browser map"),
+    ...parseOptions,
+  });
+  if (parsed.help) return parsed;
+  const [runId, requirementId, criterionText, recipePath] = parsed.positionals;
   if (!/^[1-9]\d*$/.test(criterionText)) {
-    return { error: "Criterion number must be a positive integer.\n" };
+    throw new CliError("Criterion number must be a positive integer.", {
+      code: "INVALID_ARGUMENTS",
+      usage: getUsage("verify browser map"),
+    });
   }
   let timeoutMs = null;
-  for (let index = 0; index < options.length; index += 1) {
-    const option = options[index];
-    if (option === "--timeout") {
-      const value = options[index + 1];
-      if (!value || !/^[1-9]\d*$/.test(value)) {
-        return { error: "Usage: --timeout needs a positive integer in milliseconds.\n" };
-      }
-      timeoutMs = Number(value);
-      index += 1;
-    } else {
-      return { error: BROWSER_MAP_USAGE };
+  if (parsed.options.timeout !== undefined) {
+    if (!/^[1-9]\d*$/.test(parsed.options.timeout)) {
+      throw new CliError("Usage: --timeout needs a positive integer in milliseconds.", {
+        code: "INVALID_ARGUMENTS",
+        usage: getUsage("verify browser map"),
+      });
     }
+    timeoutMs = Number(parsed.options.timeout);
   }
   return {
     runId,
@@ -464,6 +409,7 @@ function parseBrowserMapArgs(args) {
     criterionNumber: Number(criterionText),
     recipePath,
     timeoutMs,
+    json: parsed.options.json === true,
   };
 }
 
@@ -578,7 +524,7 @@ export function createPermissionPrompter({
       );
       if (request.managedServer) {
         output.write(
-          "  Development server: managed by Agent QA (started after separate permission; stopped after browser checks)\n",
+          "  Development server: managed by Veriqo (started after separate permission; stopped after browser checks)\n",
         );
       }
       output.write(`  Timeout: ${request.timeoutMs} ms\n`);
@@ -650,7 +596,7 @@ export function createPermissionPrompter({
         }\n`,
       );
       output.write(
-        "  Agent QA will start this process and stop only the process tree it started.\n",
+        "  Veriqo will start this process and stop only the process tree it started.\n",
       );
       output.write("Start this development server command? [y/N] ");
       const answer = await lineReader.nextLine();
@@ -666,19 +612,24 @@ export function createPermissionPrompter({
   };
 }
 
-async function runDiscoverCommand({ args, cwd, output, errorOutput }) {
-  try {
-    await requireInitialized(cwd);
-    if (args.length > 1 || (args.length === 1 && args[0] !== "--json")) {
-      errorOutput.write("Usage: agent-qa verify discover [--json]\n");
-      return 1;
-    }
-    const projectRoot = resolve(cwd);
-    const discovery = await discoverProjectTests({ cwd: projectRoot });
-    if (args[0] === "--json") {
-      output.write(`${JSON.stringify(discovery, null, 2)}\n`);
-      return 0;
-    }
+async function runDiscoverCommand({ args, cwd, output }) {
+  const { options: optionSpec, ...parseOptions } =
+    COMMAND_ARGUMENT_SPECS["verify discover"];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage("verify discover"),
+    ...parseOptions,
+  });
+  if (parsed.help) {
+    output.write(getHelpText("verify discover"));
+    return 0;
+  }
+  await requireInitialized(cwd);
+  const projectRoot = resolve(cwd);
+  const discovery = await discoverProjectTests({ cwd: projectRoot });
+  if (parsed.options.json) {
+    writeJson(output, discovery);
+    return 0;
+  }
     const lines = [
       "Project test discovery (read-only)",
       `Project directory: ${projectRoot}`,
@@ -732,163 +683,176 @@ async function runDiscoverCommand({ args, cwd, output, errorOutput }) {
       lines.push("", "Warnings:");
       for (const warning of discovery.warnings) lines.push(`  - ${warning}`);
     }
-    lines.push("", "No project commands were run.");
-    output.write(`${lines.join("\n")}\n`);
-    return 0;
-  } catch (error) {
-    if (error instanceof VerificationError || error instanceof RequirementsError) {
-      errorOutput.write(`${error.message}\n`);
-      return 1;
-    }
-    throw error;
-  }
+  lines.push("", "No project commands were run.");
+  output.write(`${lines.join("\n")}\n`);
+  return 0;
 }
 
-async function runMapCommand({ args, cwd, output, errorOutput }) {
-  try {
-    await requireInitialized(cwd);
-    const parsed = parseMapArgs(args);
-    if (parsed.error) {
-      errorOutput.write(parsed.error);
-      return 1;
-    }
-    const result = await mapProjectTest({ cwd, ...parsed });
-    const lines = [
-      `Mapped ${result.test.id} to ${parsed.requirementId} criterion ${parsed.criterionNumber} (${result.check.id}).`,
-      `  Test: ${result.test.id} (${result.test.kind}) - ${result.test.label}`,
-    ];
-    printCommandDetails(lines, result.test.command, cwd, "  ");
-    if (Array.isArray(result.check.additionalEnv) && result.check.additionalEnv.length > 0) {
-      lines.push(
-        `  Additional environment variables: ${result.check.additionalEnv.join(", ")}`,
-      );
-    }
-    lines.push(`Plan: ${runPlanPath(cwd, parsed.runId)}`);
-    output.write(`${lines.join("\n")}\n`);
+async function runMapCommand({ args, cwd, output }) {
+  const parsed = parseMapArgs(args);
+  if (parsed.help) {
+    output.write(getHelpText("verify map"));
     return 0;
-  } catch (error) {
-    if (error instanceof VerificationError || error instanceof RequirementsError) {
-      errorOutput.write(`${error.message}\n`);
-      return 1;
-    }
-    throw error;
   }
-}
-
-async function runPlanCommand({ taskId, fromRunId = null, cwd, output, errorOutput }) {
-  try {
-    await requireInitialized(cwd);
-    const result = await createVerificationPlan({ cwd, taskId, fromRunId });
-    const counts = countMethods(result.plan);
-    const criteriaTotal = result.plan.requirements.reduce(
-      (total, requirement) => total + requirement.criteria.length,
-      0,
-    );
-    output.write(`Verification run planned: ${result.runId}\n`);
-    output.write(`Task: ${taskId}\n`);
-    output.write(`Requirement set: version ${result.run.requirementSet.version}\n`);
-    output.write(`Requirement set hash: ${result.run.requirementSet.contentHash}\n`);
-    output.write(`Requirements: ${result.plan.requirements.length}\n`);
-    output.write(
-      `Criteria: ${criteriaTotal} (file-inspection: ${counts.fileInspection}, manual-review: ${counts.manualReview}, project-tests: ${counts.projectTests}, browser: ${counts.browser})\n`,
-    );
-    output.write(
-      `Discovered test candidates: ${(result.plan.testCatalog ?? []).length}\n`,
-    );
-    output.write(`Plan: ${result.planPath}\n`);
-    output.write(`Snapshot: ${result.snapshotPath}\n`);
-    if (result.plan.derivedFrom) {
-      const reuseLines = [];
-      printReuseTrace(reuseLines, result.plan);
-      output.write(`${reuseLines.join("\n")}\n`);
-    }
-    output.write(
-      `Review or edit the plan file before execution. Then run 'agent-qa verify run ${result.runId}'.\n`,
-    );
-    output.write(
-      `To map a discovered test to a criterion, run 'agent-qa verify map ${result.runId} <requirement-id> <criterion-number> <test-id>'.\n`,
-    );
-    output.write(
-      `To map a browser recipe, set browser.baseUrl in plan.json, then run 'agent-qa verify browser map ${result.runId} <requirement-id> <criterion-number> <recipe.json>'.\n`,
-    );
-    return 0;
-  } catch (error) {
-    if (error instanceof VerificationError || error instanceof RequirementsError) {
-      errorOutput.write(`${error.message}\n`);
-      return 1;
-    }
-    throw error;
-  }
-}
-
-async function runBrowserMapCommand({ args, cwd, output, errorOutput }) {
-  try {
-    await requireInitialized(cwd);
-    const parsed = parseBrowserMapArgs(args);
-    if (parsed.error) {
-      errorOutput.write(parsed.error);
-      return 1;
-    }
-    const recipePath = resolve(cwd, parsed.recipePath);
-    let raw;
-    try {
-      raw = await readFile(recipePath, "utf8");
-    } catch (error) {
-      if (error.code === "ENOENT") {
-        throw new VerificationError(
-          `Browser recipe file not found: ${parsed.recipePath}`,
-          "RECIPE_NOT_FOUND",
-        );
-      }
-      throw new VerificationError(
-        `Could not read browser recipe file: ${error.code ?? "read error"}`,
-        "RECIPE_READ_FAILED",
-      );
-    }
-    if (Buffer.byteLength(raw, "utf8") > MAX_RECIPE_BYTES) {
-      throw new VerificationError(
-        `Browser recipe file must be ${MAX_RECIPE_BYTES} bytes or smaller.`,
-        "RECIPE_TOO_LARGE",
-      );
-    }
-    let recipe;
-    try {
-      recipe = JSON.parse(raw);
-    } catch (error) {
-      throw new VerificationError(
-        `Browser recipe is not valid JSON: ${error.message}`,
-        "INVALID_BROWSER_RECIPE",
-      );
-    }
-    const result = await mapBrowserRecipe({
-      cwd,
+  await requireInitialized(cwd);
+  const result = await mapProjectTest({ cwd, ...parsed });
+  const planPath = runPlanPath(cwd, parsed.runId);
+  if (parsed.json) {
+    writeJson(output, {
       runId: parsed.runId,
       requirementId: parsed.requirementId,
       criterionNumber: parsed.criterionNumber,
-      recipe,
-      timeoutMs: parsed.timeoutMs,
+      checkId: result.check.id,
+      check: result.check,
+      test: result.test,
+      planPath,
     });
-    const lines = [
-      `Mapped browser recipe to ${parsed.requirementId} criterion ${parsed.criterionNumber} (${result.check.id}).`,
-      `  Requirement: ${result.requirement.requirementId} - ${result.requirement.description}`,
-      `  Criterion: ${result.criterion.criterion}`,
-      `  Base URL: ${result.plan.browser.baseUrl}`,
-    ];
-    printBrowserRecipeLines(lines, result.plan, result.check, "  ");
-    lines.push(`Plan: ${runPlanPath(cwd, parsed.runId)}`);
-    output.write(`${lines.join("\n")}\n`);
     return 0;
-  } catch (error) {
-    if (error instanceof VerificationError || error instanceof RequirementsError) {
-      errorOutput.write(`${error.message}\n`);
-      return 1;
-    }
-    throw error;
   }
+  const lines = [
+    `Mapped ${result.test.id} to ${parsed.requirementId} criterion ${parsed.criterionNumber} (${result.check.id}).`,
+    `  Test: ${result.test.id} (${result.test.kind}) - ${result.test.label}`,
+  ];
+  printCommandDetails(lines, result.test.command, cwd, "  ");
+  if (Array.isArray(result.check.additionalEnv) && result.check.additionalEnv.length > 0) {
+    lines.push(
+      `  Additional environment variables: ${result.check.additionalEnv.join(", ")}`,
+    );
+  }
+  lines.push(`Plan: ${planPath}`);
+  output.write(`${lines.join("\n")}\n`);
+  return 0;
+}
+
+async function runPlanCommand({ taskId, fromRunId = null, json = false, cwd, output }) {
+  await requireInitialized(cwd);
+  const result = await createVerificationPlan({ cwd, taskId, fromRunId });
+  const counts = countMethods(result.plan);
+  const criteriaTotal = result.plan.requirements.reduce(
+    (total, requirement) => total + requirement.criteria.length,
+    0,
+  );
+  if (json) {
+    writeJson(output, {
+      runId: result.runId,
+      taskId,
+      requirementSet: result.run.requirementSet,
+      requirements: result.plan.requirements.length,
+      criteriaTotal,
+      counts,
+      discoveredTestCandidates: (result.plan.testCatalog ?? []).length,
+      planPath: result.planPath,
+      snapshotPath: result.snapshotPath,
+      plan: result.plan,
+    });
+    return 0;
+  }
+  output.write(`Verification run planned: ${result.runId}\n`);
+  output.write(`Task: ${taskId}\n`);
+  output.write(`Requirement set: version ${result.run.requirementSet.version}\n`);
+  output.write(`Requirement set hash: ${result.run.requirementSet.contentHash}\n`);
+  output.write(`Requirements: ${result.plan.requirements.length}\n`);
+  output.write(
+    `Criteria: ${criteriaTotal} (file-inspection: ${counts.fileInspection}, manual-review: ${counts.manualReview}, project-tests: ${counts.projectTests}, browser: ${counts.browser})\n`,
+  );
+  output.write(
+    `Discovered test candidates: ${(result.plan.testCatalog ?? []).length}\n`,
+  );
+  output.write(`Plan: ${result.planPath}\n`);
+  output.write(`Snapshot: ${result.snapshotPath}\n`);
+  if (result.plan.derivedFrom) {
+    const reuseLines = [];
+    printReuseTrace(reuseLines, result.plan);
+    output.write(`${reuseLines.join("\n")}\n`);
+  }
+  output.write(
+    `Review or edit the plan file before execution. Then run 'veriqo verify run ${result.runId}'.\n`,
+  );
+  output.write(
+    `To map a discovered test to a criterion, run 'veriqo verify map ${result.runId} <requirement-id> <criterion-number> <test-id>'.\n`,
+  );
+  output.write(
+    `To map a browser recipe, set browser.baseUrl in plan.json, then run 'veriqo verify browser map ${result.runId} <requirement-id> <criterion-number> <recipe.json>'.\n`,
+  );
+  return 0;
+}
+
+async function runBrowserMapCommand({ args, cwd, output }) {
+  const parsed = parseBrowserMapArgs(args);
+  if (parsed.help) {
+    output.write(getHelpText("verify browser map"));
+    return 0;
+  }
+  await requireInitialized(cwd);
+  const recipePath = resolve(cwd, parsed.recipePath);
+  let raw;
+  try {
+    raw = await readFile(recipePath, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      throw new VerificationError(
+        `Browser recipe file not found: ${parsed.recipePath}`,
+        "RECIPE_NOT_FOUND",
+      );
+    }
+    throw new VerificationError(
+      `Could not read browser recipe file: ${error.code ?? "read error"}`,
+      "RECIPE_READ_FAILED",
+    );
+  }
+  if (Buffer.byteLength(raw, "utf8") > MAX_RECIPE_BYTES) {
+    throw new VerificationError(
+      `Browser recipe file must be ${MAX_RECIPE_BYTES} bytes or smaller.`,
+      "RECIPE_TOO_LARGE",
+    );
+  }
+  let recipe;
+  try {
+    recipe = JSON.parse(raw);
+  } catch (error) {
+    throw new VerificationError(
+      `Browser recipe is not valid JSON: ${error.message}`,
+      "INVALID_BROWSER_RECIPE",
+    );
+  }
+  const result = await mapBrowserRecipe({
+    cwd,
+    runId: parsed.runId,
+    requirementId: parsed.requirementId,
+    criterionNumber: parsed.criterionNumber,
+    recipe,
+    timeoutMs: parsed.timeoutMs,
+  });
+  const planPath = runPlanPath(cwd, parsed.runId);
+  if (parsed.json) {
+    writeJson(output, {
+      runId: parsed.runId,
+      requirementId: parsed.requirementId,
+      criterionNumber: parsed.criterionNumber,
+      checkId: result.check.id,
+      check: result.check,
+      requirement: result.requirement,
+      criterion: result.criterion,
+      baseUrl: result.baseUrl ?? result.plan.browser.baseUrl,
+      planPath,
+    });
+    return 0;
+  }
+  const lines = [
+    `Mapped browser recipe to ${parsed.requirementId} criterion ${parsed.criterionNumber} (${result.check.id}).`,
+    `  Requirement: ${result.requirement.requirementId} - ${result.requirement.description}`,
+    `  Criterion: ${result.criterion.criterion}`,
+    `  Base URL: ${result.plan.browser.baseUrl}`,
+  ];
+  printBrowserRecipeLines(lines, result.plan, result.check, "  ");
+  lines.push(`Plan: ${planPath}`);
+  output.write(`${lines.join("\n")}\n`);
+  return 0;
 }
 
 async function runRunCommand({
   runId,
+  json = false,
   cwd,
   output,
   errorOutput,
@@ -899,7 +863,7 @@ async function runRunCommand({
 }) {
   const prompter = createPermissionPrompter({
     input,
-    output,
+    output: json ? errorOutput : output,
     cwd,
     allowedTestCheckIds,
     allowedBrowserCheckIds,
@@ -915,6 +879,23 @@ async function runRunCommand({
       authorizeServer: (request) => prompter.authorizeServer(request),
     });
     const summary = result.verdicts.summary;
+    if (json) {
+      writeJson(output, {
+        runId,
+        status: result.run.status,
+        overallResult: result.verdicts.overallResult,
+        summary,
+        verdicts: result.verdicts.verdicts,
+        projectTestCommands: result.report?.projectTests?.commands ?? [],
+        browserSummary: result.report?.browser?.summary ?? null,
+        serverSummary: result.report?.server?.summary ?? null,
+        reportPaths: result.reportPaths,
+        evidenceIndexPath: runEvidenceIndexPath(cwd, runId),
+        run: result.run,
+        report: result.report,
+      });
+      return 0;
+    }
     output.write(`Verification run completed: ${runId}\n`);
     output.write(`Overall result: ${result.verdicts.overallResult}\n`);
     output.write(
@@ -941,12 +922,6 @@ async function runRunCommand({
     output.write(`Markdown report: ${result.reportPaths.markdown}\n`);
     output.write(`Evidence index: ${runEvidenceIndexPath(cwd, runId)}\n`);
     return 0;
-  } catch (error) {
-    if (error instanceof VerificationError || error instanceof RequirementsError) {
-      errorOutput.write(`${error.message}\n`);
-      return 1;
-    }
-    throw error;
   } finally {
     prompter.close();
   }
@@ -976,7 +951,7 @@ function printBrowserEvidence(lines, integrity, runId) {
     );
     if (data.server) {
       lines.push(
-        `  Development server: ${data.server.mode ?? "managed"} (${data.server.result ?? "unknown"}); started by Agent QA: ${data.server.startedByAgentQa ? "yes" : "no"}`,
+        `  Development server: ${data.server.mode ?? "managed"} (${data.server.result ?? "unknown"}); started by Veriqo: ${data.server.startedByAgentQa ? "yes" : "no"}`,
       );
     }
     lines.push(`  Base URL: ${data.baseUrl ?? "unknown"}`);
@@ -1117,7 +1092,7 @@ function printServerEvidence(lines, integrity, runId) {
     );
     lines.push(`  Base URL: ${data.baseUrl ?? "unknown"}`);
     lines.push(
-      `  Readiness timeout: ${data.readinessTimeoutMs ?? "unknown"} ms; started by Agent QA: ${data.startedByAgentQa ? "yes" : "no"}; ready at: ${data.readyAt ?? "not ready"} (${data.readinessProbes ?? 0} probes, ${data.readinessDurationMs ?? "unknown"} ms)`,
+      `  Readiness timeout: ${data.readinessTimeoutMs ?? "unknown"} ms; started by Veriqo: ${data.startedByAgentQa ? "yes" : "no"}; ready at: ${data.readyAt ?? "not ready"} (${data.readinessProbes ?? 0} probes, ${data.readinessDurationMs ?? "unknown"} ms)`,
     );
     lines.push(`  Started: ${data.startedAt ?? "not run"}`);
     lines.push(
@@ -1201,7 +1176,7 @@ function printWorkspaceContext(lines, context, contextHash) {
   );
   lines.push(`  Truncated: ${git.truncated ? "yes" : "no"}`);
   lines.push(
-    `  Sensitive paths omitted: ${git.sensitiveSkipped ?? 0}; Agent QA paths omitted: ${git.agentQaExcluded ?? 0}`,
+    `  Sensitive paths omitted: ${git.sensitiveSkipped ?? 0}; Veriqo paths omitted: ${git.agentQaExcluded ?? 0}`,
   );
   const pushPaths = (label, items) => {
     if (!Array.isArray(items) || items.length === 0) return;
@@ -1371,50 +1346,27 @@ function formatCompletionText(result) {
   return `${lines.join("\n")}\n`;
 }
 
-async function runCompletionCommand({ args, cwd, output, errorOutput }) {
-  if (args.length === 0 || args.length > 2) {
-    errorOutput.write(COMPLETION_USAGE);
-    return 1;
+async function runCompletionCommand({ args, cwd, output }) {
+  const { options: optionSpec, ...parseOptions } =
+    COMMAND_ARGUMENT_SPECS["verify completion"];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage("verify completion"),
+    ...parseOptions,
+  });
+  if (parsed.help) {
+    output.write(getHelpText("verify completion"));
+    return 0;
   }
-  let taskId = null;
-  let json = false;
-  for (const arg of args) {
-    if (arg === "--json") {
-      if (json) {
-        errorOutput.write(COMPLETION_USAGE);
-        return 1;
-      }
-      json = true;
-    } else if (arg.startsWith("--")) {
-      errorOutput.write(COMPLETION_USAGE);
-      return 1;
-    } else if (taskId === null) {
-      taskId = arg;
-    } else {
-      errorOutput.write(COMPLETION_USAGE);
-      return 1;
-    }
+  const taskId = parsed.positionals[0];
+  const json = parsed.options.json === true;
+  await requireInitialized(cwd);
+  const result = await evaluateTaskCompletion({ cwd, taskId });
+  if (json) {
+    writeJson(output, result);
+  } else {
+    output.write(formatCompletionText(result));
   }
-  if (!taskId) {
-    errorOutput.write(COMPLETION_USAGE);
-    return 1;
-  }
-  try {
-    await requireInitialized(cwd);
-    const result = await evaluateTaskCompletion({ cwd, taskId });
-    if (json) {
-      output.write(`${JSON.stringify(result, null, 2)}\n`);
-    } else {
-      output.write(formatCompletionText(result));
-    }
-    return result.result === "COMPLETE" ? 0 : 1;
-  } catch (error) {
-    if (error instanceof VerificationError || error instanceof RequirementsError) {
-      errorOutput.write(`${error.message}\n`);
-      return 1;
-    }
-    throw error;
-  }
+  return result.result === "COMPLETE" ? 0 : 1;
 }
 
 async function appendCoverageToShow(lines, cwd, runId) {
@@ -1422,26 +1374,86 @@ async function appendCoverageToShow(lines, cwd, runId) {
     const coverage = await loadRunCoverage({ cwd, runId, persist: false });
     lines.push("", formatCoverageText(coverage).trimEnd());
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     lines.push("", "Verification coverage: unavailable", `  ${error.message}`);
   }
 }
 
-async function runShowCommand({ runId, cwd, output, errorOutput }) {
+async function loadShowCoverage(cwd, runId) {
   try {
-    const config = await requireInitialized(cwd);
-    const run = await readVerificationRun(cwd, runId);
-    const lines = [
-      `Verification run: ${run.id}`,
-      `Task: ${run.taskId}`,
-      `Status: ${run.status}`,
-      `Project: ${run.project?.name ?? "unknown"}`,
-      `Requirement set: version ${run.requirementSet.version}`,
-      `Requirement set hash: ${run.requirementSet.contentHash}`,
-      `Approved at: ${run.requirementSet.approvedAt}`,
-      `Created: ${run.createdAt}`,
-    ];
+    return { coverage: await loadRunCoverage({ cwd, runId, persist: false }), coverageError: null };
+  } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
+    return { coverage: null, coverageError: error?.message ?? "Verification coverage is unavailable." };
+  }
+}
 
+async function runShowCommand({ runId, json = false, cwd, output }) {
+  const config = await requireInitialized(cwd);
+  const run = await readVerificationRun(cwd, runId);
+  const paths = {
+    run: runFilePath(cwd, runId),
+    plan: runPlanPath(cwd, runId),
+    snapshot: runSnapshotPath(cwd, runId),
+    ...(run.contextFile ? { workspaceContext: runContextPath(cwd, runId) } : {}),
+    evidenceIndex: runEvidenceIndexPath(cwd, runId),
+    jsonReport: runReportPath(cwd, runId, "json"),
+    markdownReport: runReportPath(cwd, runId, "md"),
+  };
+  if (json) {
     if (run.status === VERIFICATION_RUN_STATUS.PLANNED) {
+      const { data: plan } = await readRunPlan(cwd, runId);
+      const { coverage, coverageError } = await loadShowCoverage(cwd, runId);
+      writeJson(output, {
+        runId: run.id,
+        run,
+        plan,
+        coverage,
+        ...(coverageError ? { coverageError } : {}),
+        paths,
+      });
+      return 0;
+    }
+    const { data: verdicts } = await readRunVerdicts(cwd, runId);
+    const integrity = await verifyEvidenceIntegrity(cwd, runId);
+    let context = null;
+    let contextError = null;
+    try {
+      context = (await readRunContext(cwd, runId))?.data ?? null;
+    } catch (error) {
+      if (isStorageSafetyError(error)) throw error;
+      contextError = error?.message ?? "Workspace verification state could not be read.";
+    }
+    const { coverage, coverageError } = await loadShowCoverage(cwd, runId);
+    writeJson(output, {
+      runId: run.id,
+      run,
+      verdicts,
+      evidenceIntegrity: {
+        valid: integrity.valid === true,
+        items: Array.isArray(integrity.index?.items) ? integrity.index.items.length : 0,
+        errors: Array.isArray(integrity.errors) ? integrity.errors : [],
+      },
+      context,
+      ...(contextError ? { contextError } : {}),
+      coverage,
+      ...(coverageError ? { coverageError } : {}),
+      paths,
+    });
+    return 0;
+  }
+  const lines = [
+    `Verification run: ${run.id}`,
+    `Task: ${run.taskId}`,
+    `Status: ${run.status}`,
+    `Project: ${run.project?.name ?? "unknown"}`,
+    `Requirement set: version ${run.requirementSet.version}`,
+    `Requirement set hash: ${run.requirementSet.contentHash}`,
+    `Approved at: ${run.requirementSet.approvedAt}`,
+    `Created: ${run.createdAt}`,
+  ];
+
+  if (run.status === VERIFICATION_RUN_STATUS.PLANNED) {
       const { data: plan } = await readRunPlan(cwd, runId);
       lines.push("", "The plan has not run yet.");
       lines.push(`Plan: ${runPlanPath(cwd, runId)}`);
@@ -1453,9 +1465,9 @@ async function runShowCommand({ runId, cwd, output, errorOutput }) {
       await appendCoverageToShow(lines, cwd, runId);
       lines.push(
         "",
-        `Map tests with 'agent-qa verify map ${runId} <requirement-id> <criterion-number> <test-id>', map a browser recipe with 'agent-qa verify browser map ${runId} <requirement-id> <criterion-number> <recipe.json>', or edit the plan JSON.`,
+        `Map tests with 'veriqo verify map ${runId} <requirement-id> <criterion-number> <test-id>', map a browser recipe with 'veriqo verify browser map ${runId} <requirement-id> <criterion-number> <recipe.json>', or edit the plan JSON.`,
       );
-      lines.push("", `Run 'agent-qa verify run ${runId}' to execute the plan.`);
+      lines.push("", `Run 'veriqo verify run ${runId}' to execute the plan.`);
     } else {
       const { data: verdicts } = await readRunVerdicts(cwd, runId);
       const summary = verdicts.summary;
@@ -1468,7 +1480,8 @@ async function runShowCommand({ runId, cwd, output, errorOutput }) {
       try {
         const { data: plan } = await readRunPlan(cwd, runId);
         printReuseTrace(lines, plan);
-      } catch {
+      } catch (error) {
+        if (isStorageSafetyError(error)) throw error;
         // Completed-run display still works when a legacy plan cannot be read.
       }
       lines.push("", "Requirement verdicts:");
@@ -1569,6 +1582,7 @@ async function runShowCommand({ runId, cwd, output, errorOutput }) {
           run.contextHash ?? null,
         );
       } catch (error) {
+        if (isStorageSafetyError(error)) throw error;
         lines.push(
           "",
           `Workspace verification state could not be read: ${error.message}`,
@@ -1591,13 +1605,6 @@ async function runShowCommand({ runId, cwd, output, errorOutput }) {
     }
     output.write(`${lines.join("\n")}\n`);
     return 0;
-  } catch (error) {
-    if (error instanceof VerificationError || error instanceof RequirementsError) {
-      errorOutput.write(`${error.message}\n`);
-      return 1;
-    }
-    throw error;
-  }
 }
 
 export async function runVerifyCommand({
@@ -1608,51 +1615,89 @@ export async function runVerifyCommand({
   errorOutput,
 }) {
   const errors = errorOutput ?? output;
-  if (args.length === 0 || args[0] === "--help" || args[0] === "-h") {
+  if (args.length === 0 || (args.length === 1 && isHelpArg(args[0]))) {
     output.write(verificationHelpText);
     return 0;
+  }
+  if (isHelpArg(args[0])) {
+    throw new CliError(`Unexpected argument: ${args[1]}`, {
+      code: "INVALID_ARGUMENTS",
+      usage: getUsage("verify"),
+    });
   }
   const [command, ...rest] = args;
   if (command === "plan") {
     const parsed = parsePlanArgs(rest);
-    if (parsed.error) {
-      errors.write(parsed.error);
-      return 1;
+    if (parsed.help) {
+      output.write(getHelpText("verify plan"));
+      return 0;
     }
     return runPlanCommand({
       taskId: parsed.taskId,
       fromRunId: parsed.fromRunId,
+      json: parsed.json,
       cwd,
       output,
-      errorOutput: errors,
     });
   }
   if (command === "discover") {
-    return runDiscoverCommand({ args: rest, cwd, output, errorOutput: errors });
+    return runDiscoverCommand({ args: rest, cwd, output });
   }
   if (command === "map") {
-    return runMapCommand({ args: rest, cwd, output, errorOutput: errors });
+    return runMapCommand({ args: rest, cwd, output });
   }
   if (command === "browser") {
+    if (rest.length === 1 && isHelpArg(rest[0])) {
+      output.write(getHelpText("verify browser"));
+      return 0;
+    }
+    if (isHelpArg(rest[0])) {
+      throw new CliError(`Unexpected argument: ${rest[1]}`, {
+        code: "INVALID_ARGUMENTS",
+        usage: getUsage("verify browser map"),
+      });
+    }
+    if (rest.length === 0) {
+      throw new CliError("Missing required arguments.", {
+        code: "INVALID_ARGUMENTS",
+        usage: getUsage("verify browser map"),
+      });
+    }
     if (rest[0] !== "map") {
-      errors.write(BROWSER_MAP_USAGE);
-      return 1;
+      if (rest[0].startsWith("-")) {
+        throw new CliError("Missing required arguments.", {
+          code: "INVALID_ARGUMENTS",
+          hint: "Run 'veriqo verify browser --help' for usage.",
+          usage: getUsage("verify browser map"),
+        });
+      }
+      throw new CliError(`Unknown verify browser command or option: ${rest.join(" ")}`, {
+        code: "UNKNOWN_COMMAND",
+        hint: "Run 'veriqo verify browser --help' for usage.",
+        usage: getUsage("verify browser map"),
+      });
     }
     return runBrowserMapCommand({
       args: rest.slice(1),
       cwd,
       output,
-      errorOutput: errors,
     });
   }
   if (command === "run") {
     const parsed = parseRunArgs(rest);
+    if (parsed.help) {
+      output.write(getHelpText("verify run"));
+      return 0;
+    }
     if (parsed.error) {
-      errors.write(parsed.error);
-      return 1;
+      throw new CliError(parsed.message ?? parsed.error.trim(), {
+        code: "INVALID_ARGUMENTS",
+        usage: getUsage("verify run"),
+      });
     }
     return runRunCommand({
       runId: parsed.runId,
+      json: parsed.json === true,
       cwd,
       output,
       errorOutput: errors,
@@ -1663,14 +1708,25 @@ export async function runVerifyCommand({
     });
   }
   if (command === "show") {
-    if (rest.length !== 1) {
-      errors.write("Usage: agent-qa verify show <run-id>\n");
-      return 1;
+    const { options: optionSpec, ...parseOptions } =
+      COMMAND_ARGUMENT_SPECS["verify show"];
+    const parsed = parseCommandArgs(rest, optionSpec, {
+      usage: getUsage("verify show"),
+      ...parseOptions,
+    });
+    if (parsed.help) {
+      output.write(getHelpText("verify show"));
+      return 0;
     }
-    return runShowCommand({ runId: rest[0], cwd, output, errorOutput: errors });
+    return runShowCommand({
+      runId: parsed.positionals[0],
+      json: parsed.options.json === true,
+      cwd,
+      output,
+    });
   }
   if (command === "completion") {
-    return runCompletionCommand({ args: rest, cwd, output, errorOutput: errors });
+    return runCompletionCommand({ args: rest, cwd, output });
   }
   if (
     command === "author" ||
@@ -1687,8 +1743,9 @@ export async function runVerifyCommand({
       errorOutput: errors,
     });
   }
-  errors.write(
-    `Unknown verify command or option: ${args.join(" ")}\nRun 'agent-qa verify --help' to see available commands.\n`,
-  );
-  return 1;
+  throw new CliError(`Unknown verify command or option: ${args.join(" ")}`, {
+    code: "UNKNOWN_COMMAND",
+    hint: "Run 'veriqo verify --help' to see available commands.",
+    usage: getUsage("verify"),
+  });
 }

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { run } from "../src/cli.js";
@@ -334,6 +334,51 @@ async function startMockOllama(t) {
   return { endpoint, requests };
 }
 
+const legacyHookTemplateUrl = new URL(
+  "./fixtures/legacy-hook-runtime-v1.txt",
+  import.meta.url,
+);
+
+async function renderLegacyRuntimeV1Script(currentScript) {
+  const template = await readFile(legacyHookTemplateUrl, "utf8");
+  const match = currentScript.match(
+    /const AGENT_CONFIG = (\{[\s\S]*?\});\r?\nconst AGENT_QA_RUNTIME_VERSION = \d+;/,
+  );
+  assert.ok(match, "current hook script must contain AGENT_CONFIG");
+  const script = template
+    .replace("/* __AGENT_QA_AGENT_CONFIG__ */ null", () => match[1])
+    .replace("/* __AGENT_QA_RUNTIME_VERSION__ */ 0", () => "1");
+  assert.equal(script.includes("__AGENT_QA_"), false);
+  assert.match(script, /const AGENT_QA_RUNTIME_VERSION = 1;/);
+  assert.equal(script.includes("readStorageFile"), false);
+  return script;
+}
+
+function addCustomUserHook(settings, agentId) {
+  const next = { ...settings, userCustom: { keep: "YES-SETTINGS-KEEP" } };
+  if (agentId === "cursor") {
+    next.hooks = { ...(settings.hooks ?? {}) };
+    next.hooks.beforeSubmitPrompt = [
+      ...(next.hooks.beforeSubmitPrompt ?? []),
+      { command: "echo user-hook" },
+    ];
+  } else if (agentId === "google-antigravity") {
+    const entry = { ...(settings["agent-qa"] ?? {}) };
+    entry.PreInvocation = [
+      ...(entry.PreInvocation ?? []),
+      { type: "command", command: "echo user-hook" },
+    ];
+    next["agent-qa"] = entry;
+  } else {
+    next.hooks = { ...(settings.hooks ?? {}) };
+    next.hooks.UserPromptSubmit = [
+      ...(next.hooks.UserPromptSubmit ?? []),
+      { hooks: [{ type: "command", command: "echo user-hook" }] },
+    ];
+  }
+  return next;
+}
+
 function legacyHookScript(caseData) {
   return `#!/usr/bin/env node
 // LEGACY_MARKER
@@ -382,7 +427,7 @@ test("shared integration model reports accurate capability descriptions", () => 
   }
   const byId = new Map(integrations.map((adapter) => [adapter.id, adapter]));
   assert.equal(byId.get("openai-codex").activation, "automatic after trust");
-  assert.match(byId.get("openai-codex").trustNote, /trust the Agent QA hooks/);
+  assert.match(byId.get("openai-codex").trustNote, /trust the Veriqo hooks/);
   assert.equal(byId.get("google-antigravity").capabilities.sessionEnd, false);
 });
 
@@ -503,7 +548,7 @@ test("legacy configurations and old hook installations migrate cleanly for every
       assert.equal(await readFile(legacyEventPath, "utf8"), legacyEventText);
 
       const scriptText = await readFile(scriptPath, "utf8");
-      assert.match(scriptText, /const AGENT_QA_RUNTIME_VERSION = 1;/);
+      assert.match(scriptText, /const AGENT_QA_RUNTIME_VERSION = 4;/);
       assert.doesNotMatch(scriptText, /LEGACY_MARKER/);
 
       result = await runCli(["integrations", "status", "--json"], cwd);
@@ -517,6 +562,112 @@ test("legacy configurations and old hook installations migrate cleanly for every
       doctor = JSON.parse(result.stdout);
       assert.equal(doctor.ok, true);
     });
+  }
+});
+
+test("real legacy runtime v1 hooks upgrade via setup and integrations install for every agent", async (t) => {
+  for (const repairMode of ["setup", "install"]) {
+    for (const caseData of agentCases) {
+      await t.test(`${repairMode}: ${caseData.name}`, async (t) => {
+        const cwd = await tempDir(t, "agent-qa-legacy-runtime-");
+        await writeProject(cwd);
+
+        let result = await runCli(["setup", "--agent", caseData.name, "--json"], cwd);
+        assert.equal(result.status, 0, result.stderr);
+        const initialStatus = JSON.parse(
+          (await runCli(["integrations", "status", "--json"], cwd)).stdout,
+        );
+        const scriptPath = join(cwd, ...caseData.script.split("/"));
+        assert.equal(initialStatus.scriptPath, scriptPath);
+        const currentScript = await readFile(scriptPath, "utf8");
+        await writeFile(scriptPath, await renderLegacyRuntimeV1Script(currentScript), "utf8");
+
+        const configPath = join(cwd, ".agent-qa", "config.json");
+        const config = JSON.parse(await readFile(configPath, "utf8"));
+        config.customSetting = { keep: "YES-CONFIG-KEEP" };
+        config.developmentServer = { command: "npm run dev", source: "detected" };
+        await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`);
+
+        const settingsPath = initialStatus.settingsPath ?? initialStatus.hooksPath;
+        const settingsBefore = addCustomUserHook(
+          JSON.parse(await readFile(settingsPath, "utf8")),
+          caseData.id,
+        );
+        await writeFile(settingsPath, `${JSON.stringify(settingsBefore, null, 2)}\n`);
+
+        const legacyTaskPath = join(cwd, ".agent-qa", "tasks", "task-legacy.json");
+        await mkdir(dirname(legacyTaskPath), { recursive: true });
+        const legacyTaskText =
+          '{"schemaVersion":1,"id":"task-legacy","marker":"keep-me"}\n';
+        await writeFile(legacyTaskPath, legacyTaskText, "utf8");
+        const legacyEventPath = join(cwd, ".agent-qa", "events", "legacy-event.json");
+        await mkdir(dirname(legacyEventPath), { recursive: true });
+        const legacyEventText = '{"marker":"keep-event"}\n';
+        await writeFile(legacyEventPath, legacyEventText, "utf8");
+
+        result = await runCli(["integrations", "status", "--json"], cwd);
+        assert.equal(result.status, 0, result.stderr);
+        let status = JSON.parse(result.stdout);
+        assert.equal(status.state, "outdated");
+        assert.equal(status.installed, true);
+        assert.equal(status.current, false);
+        assert.equal(status.working, true);
+
+        result = await runCli(["integrations", "doctor", "--json"], cwd);
+        assert.equal(result.status, 1);
+        let doctor = JSON.parse(result.stdout);
+        assert.equal(doctor.ok, false);
+        assert.equal(
+          doctor.checks.find((check) => check.id === "hook-runtime-current").ok,
+          false,
+        );
+
+        result = await runCli(
+          repairMode === "setup"
+            ? ["setup", "--json"]
+            : ["integrations", "install", caseData.name, "--json"],
+          cwd,
+        );
+        assert.equal(result.status, 0, result.stderr);
+        if (repairMode === "setup") assert.equal(JSON.parse(result.stdout).ok, true);
+
+        const repairedScript = await readFile(scriptPath, "utf8");
+        assert.equal(repairedScript, currentScript);
+        assert.match(repairedScript, /const AGENT_QA_RUNTIME_VERSION = 4;/);
+        assert.equal(repairedScript.includes("const AGENT_QA_RUNTIME_VERSION = 1;"), false);
+
+        const migratedConfig = JSON.parse(await readFile(configPath, "utf8"));
+        assert.equal(migratedConfig.codingAgent.id, caseData.id);
+        assert.equal(migratedConfig.codingAgent.name, caseData.name);
+        assert.deepEqual(migratedConfig.customSetting, { keep: "YES-CONFIG-KEEP" });
+        assert.equal(migratedConfig.developmentServer.command, "npm run dev");
+        assert.equal(await readFile(legacyTaskPath, "utf8"), legacyTaskText);
+        assert.equal(await readFile(legacyEventPath, "utf8"), legacyEventText);
+        const settingsAfter = JSON.parse(await readFile(settingsPath, "utf8"));
+        assert.deepEqual(settingsAfter.userCustom, { keep: "YES-SETTINGS-KEEP" });
+        assert.equal(JSON.stringify(settingsAfter).includes("echo user-hook"), true);
+        assert.equal(
+          JSON.stringify(settingsAfter).includes(caseData.script.split("/").at(-1)),
+          true,
+        );
+
+        result = await runCli(["integrations", "status", "--json"], cwd);
+        assert.equal(result.status, 0, result.stderr);
+        status = JSON.parse(result.stdout);
+        assert.equal(status.state, "installed");
+        assert.equal(status.current, true);
+        assert.equal(status.working, true);
+
+        result = await runCli(["integrations", "doctor", "--json"], cwd);
+        assert.equal(result.status, 0, result.stderr);
+        doctor = JSON.parse(result.stdout);
+        assert.equal(doctor.ok, true);
+        assert.equal(
+          doctor.checks.find((check) => check.id === "hook-runtime-current").ok,
+          true,
+        );
+      });
+    }
   }
 });
 
@@ -543,7 +694,7 @@ test("hooks keep task and event writes inside the intended project and ignore ma
       );
       let tasks = await readTasks(cwd);
       assert.equal(tasks.length, 1);
-      assert.equal(tasks[0].project.directory, resolve(cwd));
+      assert.equal(await realpath(tasks[0].project.directory), await realpath(cwd));
       assert.equal(tasks[0].sessionId, sessionId);
       assert.equal(await exists(join(outside, ".agent-qa")), false);
 
@@ -678,7 +829,7 @@ test("shared offline end-to-end flow passes for all five agents with identical v
       assert.equal(task.followUps[0].text, followUp);
       const events = await readJsonDirectory(cwd, "events");
       assert.equal(events.length, caseData.sessionEndPayload ? 2 : 1);
-      assert.equal(task.project.directory, resolve(cwd));
+      assert.equal(await realpath(task.project.directory), await realpath(cwd));
 
       result = await runCli(
         [

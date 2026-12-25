@@ -747,7 +747,7 @@ test("invalid edits fail validation, invalid JSON is reported, and approval is r
   for (const command of ["show", "validate", "approve", "status"]) {
     const result = executeSync(["requirements", command, taskId], cwd);
     assert.equal(result.status, 1, command);
-    assert.match(result.stdout, /not valid JSON/);
+    assert.match(result.stderr, /not valid JSON/);
   }
   const listWithBroken = executeSync(["requirements", "list"], cwd);
   assert.equal(listWithBroken.status, 0, listWithBroken.stderr);
@@ -847,8 +847,8 @@ test("missing, unknown, unavailable, and model-less AI providers fail with helpf
 
   const missingConfig = executeSync(["requirements", "generate", taskId], cwd);
   assert.equal(missingConfig.status, 1);
-  assert.match(missingConfig.stdout, /Requirement extraction is not configured/);
-  assert.match(missingConfig.stdout, /agent-qa requirements configure/);
+  assert.match(missingConfig.stderr, /Requirement extraction is not configured/);
+  assert.match(missingConfig.stderr, /veriqo requirements configure/);
   assert.deepEqual(await listRequirementFiles(cwd), []);
 
   const unknownProvider = executeSync(
@@ -862,8 +862,8 @@ test("missing, unknown, unavailable, and model-less AI providers fail with helpf
   });
   const unknown = executeSync(["requirements", "generate", taskId], cwd);
   assert.equal(unknown.status, 1);
-  assert.match(unknown.stdout, /Unknown AI provider: cloud/);
-  assert.match(unknown.stdout, /Available providers: ollama, gemini/);
+  assert.match(unknown.stderr, /Unknown AI provider: cloud/);
+  assert.match(unknown.stderr, /Available providers: ollama, gemini/);
   assert.deepEqual(await listRequirementFiles(cwd), []);
 
   await writeProjectConfig(cwd, {
@@ -898,9 +898,9 @@ test("missing, unknown, unavailable, and model-less AI providers fail with helpf
   });
   const missingModel = await executeAsync(["requirements", "generate", taskId], cwd);
   assert.equal(missingModel.status, 1);
-  assert.match(missingModel.stdout, /Model "wanted-model" is not installed in Ollama/);
-  assert.match(missingModel.stdout, /Installed models: other:latest/);
-  assert.match(missingModel.stdout, /ollama pull wanted-model/);
+  assert.match(missingModel.stderr, /Model "wanted-model" is not installed in Ollama/);
+  assert.match(missingModel.stderr, /Installed models: other:latest/);
+  assert.match(missingModel.stderr, /ollama pull wanted-model/);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].method, "GET");
   assert.deepEqual(await listRequirementFiles(cwd), []);
@@ -921,8 +921,8 @@ test("missing, unknown, unavailable, and model-less AI providers fail with helpf
   });
   const invalidFromServer = await executeAsync(["requirements", "generate", taskId], cwd);
   assert.equal(invalidFromServer.status, 1);
-  assert.match(invalidFromServer.stdout, /did not return valid JSON/);
-  assert.match(invalidFromServer.stdout, /No requirement set was saved/);
+  assert.match(invalidFromServer.stderr, /did not return valid JSON/);
+  assert.match(invalidFromServer.stderr, /No requirement set was saved/);
   assert.deepEqual(await listRequirementFiles(cwd), []);
 });
 
@@ -933,7 +933,7 @@ test("configure validates provider, model, endpoint, and does not store credenti
   const uninitialized = await tempProject(t);
   const notInitialized = executeSync(["requirements", "configure", "--model", "x"], uninitialized);
   assert.equal(notInitialized.status, 1);
-  assert.match(notInitialized.stdout, /not initialized/);
+  assert.match(notInitialized.stderr, /not initialized/);
 
   const showEmpty = executeSync(["requirements", "configure"], cwd);
   assert.equal(showEmpty.status, 0, showEmpty.stderr);
@@ -963,26 +963,26 @@ test("configure validates provider, model, endpoint, and does not store credenti
     cwd,
   );
   assert.equal(unknownProvider.status, 1);
-  assert.match(unknownProvider.stdout, /Unknown AI provider: other-ai/);
-  assert.match(unknownProvider.stdout, /Available providers: ollama, gemini/);
+  assert.match(unknownProvider.stderr, /Unknown AI provider: other-ai/);
+  assert.match(unknownProvider.stderr, /Available providers: ollama, gemini/);
 
   const missingValue = executeSync(["requirements", "configure", "--model"], cwd);
   assert.equal(missingValue.status, 1);
-  assert.match(missingValue.stdout, /Missing value for --model/);
+  assert.match(missingValue.stderr, /Missing value for --model/);
 
   const badProtocol = executeSync(
     ["requirements", "configure", "--model", "qwen-test", "--endpoint", "ftp://localhost:11434"],
     cwd,
   );
   assert.equal(badProtocol.status, 1);
-  assert.match(badProtocol.stdout, /must start with http:\/\/ or https:\/\//);
+  assert.match(badProtocol.stderr, /must start with http:\/\/ or https:\/\//);
 
   const badUrl = executeSync(
     ["requirements", "configure", "--model", "qwen-test", "--endpoint", "not a url"],
     cwd,
   );
   assert.equal(badUrl.status, 1);
-  assert.match(badUrl.stdout, /Invalid endpoint URL/);
+  assert.match(badUrl.stderr, /Invalid endpoint URL/);
 
   const credentialsInUrl = executeSync(
     [
@@ -996,7 +996,7 @@ test("configure validates provider, model, endpoint, and does not store credenti
     cwd,
   );
   assert.equal(credentialsInUrl.status, 1);
-  assert.match(credentialsInUrl.stdout, /Do not put credentials in the endpoint URL/);
+  assert.match(credentialsInUrl.stderr, /Do not put credentials in the endpoint URL/);
   assert.doesNotMatch(await readFile(configPath, "utf8"), /user:pass/);
 
   const apiKeyOption = executeSync(
@@ -1004,8 +1004,8 @@ test("configure validates provider, model, endpoint, and does not store credenti
     cwd,
   );
   assert.equal(apiKeyOption.status, 1);
-  assert.match(apiKeyOption.stdout, /Unknown configure option: --api-key/);
-  assert.match(apiKeyOption.stdout, /Credentials are not stored/);
+  assert.match(apiKeyOption.stderr, /Unknown configure option: --api-key/);
+  assert.match(apiKeyOption.stderr, /Credentials are not stored/);
   assert.doesNotMatch(await readFile(configPath, "utf8"), /super-secret|apiKey/);
 
   const remote = executeSync(
@@ -1032,7 +1032,7 @@ test("configure validates provider, model, endpoint, and does not store credenti
 
   const help = executeSync(["requirements", "configure", "--help"], cwd);
   assert.equal(help.status, 0, help.stderr);
-  assert.match(help.stdout, /agent-qa requirements configure/);
+  assert.match(help.stdout, /veriqo requirements configure/);
 });
 
 test("requirements CLI reports missing tasks, missing sets, help, and unknown commands", async (t) => {
@@ -1048,26 +1048,26 @@ test("requirements CLI reports missing tasks, missing sets, help, and unknown co
 
   const missingTask = executeSync(["requirements", "generate", "task-missing"], cwd);
   assert.equal(missingTask.status, 1);
-  assert.match(missingTask.stdout, /Task not found: task-missing/);
+  assert.match(missingTask.stderr, /Task not found: task-missing/);
 
   for (const command of ["show", "validate", "approve", "status"]) {
     const result = executeSync(["requirements", command, "task-missing"], cwd);
     assert.equal(result.status, 1, command);
-    assert.match(result.stdout, /Task not found: task-missing/);
+    assert.match(result.stderr, /Task not found: task-missing/);
   }
 
   const noSetShow = executeSync(["requirements", "show", taskId], cwd);
   assert.equal(noSetShow.status, 1);
-  assert.match(noSetShow.stdout, /No requirement set found/);
-  assert.match(noSetShow.stdout, /requirements generate/);
+  assert.match(noSetShow.stderr, /No requirement set found/);
+  assert.match(noSetShow.stderr, /requirements generate/);
 
   const noSetValidate = executeSync(["requirements", "validate", taskId], cwd);
   assert.equal(noSetValidate.status, 1);
-  assert.match(noSetValidate.stdout, /No requirement set found/);
+  assert.match(noSetValidate.stderr, /No requirement set found/);
 
   const noSetApprove = executeSync(["requirements", "approve", taskId], cwd);
   assert.equal(noSetApprove.status, 1);
-  assert.match(noSetApprove.stdout, /No requirement set found/);
+  assert.match(noSetApprove.stderr, /No requirement set found/);
 
   const noSetStatus = executeSync(["requirements", "status", taskId], cwd);
   assert.equal(noSetStatus.status, 0, noSetStatus.stderr);
@@ -1089,12 +1089,12 @@ test("requirements CLI reports missing tasks, missing sets, help, and unknown co
 
   const wrongArgs = executeSync(["requirements", "generate"], cwd);
   assert.equal(wrongArgs.status, 1);
-  assert.match(wrongArgs.stdout, /Usage: agent-qa requirements generate <task-id>/);
+  assert.match(wrongArgs.stderr, /Usage: veriqo requirements generate <task-id>/);
 
   const uninitialized = await tempProject(t);
   const notInitialized = executeSync(["requirements", "list"], uninitialized);
   assert.equal(notInitialized.status, 1);
-  assert.match(notInitialized.stdout, /not initialized/);
+  assert.match(notInitialized.stderr, /not initialized/);
 });
 
 test("provider registry is expandable and saved requirement structure is validated", async (t) => {
@@ -1465,7 +1465,7 @@ test("Gemini configuration supports defaults, provider switching, and preserves 
     { env: cleanEnv },
   );
   assert.equal(ollamaWithoutModel.status, 1);
-  assert.match(ollamaWithoutModel.stdout, /A model is required/);
+  assert.match(ollamaWithoutModel.stderr, /A model is required/);
 
   const remote = executeSync(
     [
@@ -1501,7 +1501,7 @@ test("Gemini configuration supports defaults, provider switching, and preserves 
     { env: cleanEnv },
   );
   assert.equal(badEndpoint.status, 1);
-  assert.match(badEndpoint.stdout, /must start with http:\/\/ or https:\/\//);
+  assert.match(badEndpoint.stderr, /must start with http:\/\/ or https:\/\//);
 
   const credentialsInUrl = executeSync(
     [
@@ -1516,7 +1516,7 @@ test("Gemini configuration supports defaults, provider switching, and preserves 
     { env: cleanEnv },
   );
   assert.equal(credentialsInUrl.status, 1);
-  assert.match(credentialsInUrl.stdout, /Do not put credentials in the endpoint URL/);
+  assert.match(credentialsInUrl.stderr, /Do not put credentials in the endpoint URL/);
 
   const keyInQuery = executeSync(
     [
@@ -1531,7 +1531,8 @@ test("Gemini configuration supports defaults, provider switching, and preserves 
     { env: cleanEnv },
   );
   assert.equal(keyInQuery.status, 1);
-  assert.match(keyInQuery.stdout, /must not include a query string or fragment/);
+  assert.match(keyInQuery.stderr, /must not include a query string or fragment/);
+  assert.doesNotMatch(keyInQuery.stderr, /super-secret-key/);
   assert.doesNotMatch(keyInQuery.stdout, /super-secret-key/);
 
   const apiKeyOption = executeSync(
@@ -1540,8 +1541,9 @@ test("Gemini configuration supports defaults, provider switching, and preserves 
     { env: cleanEnv },
   );
   assert.equal(apiKeyOption.status, 1);
-  assert.match(apiKeyOption.stdout, /Unknown configure option: --api-key/);
-  assert.match(apiKeyOption.stdout, /Credentials are not stored/);
+  assert.match(apiKeyOption.stderr, /Unknown configure option: --api-key/);
+  assert.match(apiKeyOption.stderr, /Credentials are not stored/);
+  assert.doesNotMatch(apiKeyOption.stderr, /super-secret-key/);
   assert.doesNotMatch(apiKeyOption.stdout, /super-secret-key/);
   assert.equal(await readFile(configPath, "utf8"), configTextBeforeBad);
 
@@ -1581,9 +1583,9 @@ test("Gemini failures for missing key, bad key, rate limits, outage, and missing
     env: envWithoutGeminiKey(),
   });
   assert.equal(missingKey.status, 1);
-  assert.match(missingKey.stdout, /GEMINI_API_KEY is not set/);
-  assert.match(missingKey.stdout, /environment/);
-  assert.match(missingKey.stdout, /Do not store the API key in project configuration/);
+  assert.match(missingKey.stderr, /GEMINI_API_KEY is not set/);
+  assert.match(missingKey.stderr, /environment/);
+  assert.match(missingKey.stderr, /Do not store the API key in project configuration/);
   assert.equal(mock.requests.length, 0);
   assert.deepEqual(await listRequirementFiles(cwd), []);
 
@@ -1598,9 +1600,9 @@ test("Gemini failures for missing key, bad key, rate limits, outage, and missing
   }));
   const invalidKey = await executeAsync(["requirements", "generate", taskId], cwd, { env });
   assert.equal(invalidKey.status, 1);
-  assert.match(invalidKey.stdout, /HTTP 401/);
-  assert.match(invalidKey.stdout, /GEMINI_API_KEY/);
-  assert.match(invalidKey.stdout, /API key not valid/);
+  assert.match(invalidKey.stderr, /HTTP 401/);
+  assert.match(invalidKey.stderr, /GEMINI_API_KEY/);
+  assert.match(invalidKey.stderr, /API key not valid/);
   assert.equal(invalidKey.stdout.includes(TEST_GEMINI_KEY), false);
   assert.equal(invalidKey.stderr.includes(TEST_GEMINI_KEY), false);
   assert.deepEqual(await listRequirementFiles(cwd), []);
@@ -1616,9 +1618,9 @@ test("Gemini failures for missing key, bad key, rate limits, outage, and missing
   }));
   const blockedKey = await executeAsync(["requirements", "generate", taskId], cwd, { env });
   assert.equal(blockedKey.status, 1);
-  assert.match(blockedKey.stdout, /HTTP 403/);
-  assert.match(blockedKey.stdout, /GEMINI_API_KEY/);
-  assert.match(blockedKey.stdout, /\[redacted\]/);
+  assert.match(blockedKey.stderr, /HTTP 403/);
+  assert.match(blockedKey.stderr, /GEMINI_API_KEY/);
+  assert.match(blockedKey.stderr, /\[redacted\]/);
   assert.equal(blockedKey.stdout.includes(TEST_GEMINI_KEY), false);
   assert.equal(blockedKey.stderr.includes(TEST_GEMINI_KEY), false);
   assert.deepEqual(await listRequirementFiles(cwd), []);
@@ -1635,8 +1637,8 @@ test("Gemini failures for missing key, bad key, rate limits, outage, and missing
   }));
   const invalidKeyPost = await executeAsync(["requirements", "generate", taskId], cwd, { env });
   assert.equal(invalidKeyPost.status, 1);
-  assert.match(invalidKeyPost.stdout, /rejected the API key \(HTTP 400\)/);
-  assert.match(invalidKeyPost.stdout, /GEMINI_API_KEY/);
+  assert.match(invalidKeyPost.stderr, /rejected the API key \(HTTP 400\)/);
+  assert.match(invalidKeyPost.stderr, /GEMINI_API_KEY/);
   assert.equal(invalidKeyPost.stdout.includes(TEST_GEMINI_KEY), false);
   assert.deepEqual(await listRequirementFiles(cwd), []);
 
@@ -1648,9 +1650,9 @@ test("Gemini failures for missing key, bad key, rate limits, outage, and missing
   }));
   const rateLimited = await executeAsync(["requirements", "generate", taskId], cwd, { env });
   assert.equal(rateLimited.status, 1);
-  assert.match(rateLimited.stdout, /rate limit or quota exceeded \(HTTP 429\)/);
-  assert.match(rateLimited.stdout, /Wait and try again/);
-  assert.match(rateLimited.stdout, /rate_limit_exceeded/);
+  assert.match(rateLimited.stderr, /rate limit or quota exceeded \(HTTP 429\)/);
+  assert.match(rateLimited.stderr, /Wait and try again/);
+  assert.match(rateLimited.stderr, /rate_limit_exceeded/);
   assert.deepEqual(await listRequirementFiles(cwd), []);
 
   mock.setInteractionHandler(() => ({
@@ -1664,8 +1666,8 @@ test("Gemini failures for missing key, bad key, rate limits, outage, and missing
   }));
   const unavailable = await executeAsync(["requirements", "generate", taskId], cwd, { env });
   assert.equal(unavailable.status, 1);
-  assert.match(unavailable.stdout, /temporarily unavailable \(HTTP 503/);
-  assert.match(unavailable.stdout, /Try again later/);
+  assert.match(unavailable.stderr, /temporarily unavailable \(HTTP 503/);
+  assert.match(unavailable.stderr, /Try again later/);
   assert.deepEqual(await listRequirementFiles(cwd), []);
 
   mock.setInteractionHandler(undefined);
@@ -1678,10 +1680,10 @@ test("Gemini failures for missing key, bad key, rate limits, outage, and missing
   const missingModel = await executeAsync(["requirements", "generate", taskId], cwd, { env });
   assert.equal(missingModel.status, 1);
   assert.match(
-    missingModel.stdout,
+    missingModel.stderr,
     /Model "gemini-3\.5-flash-lite" is not available in the Gemini API \(HTTP 404/,
   );
-  assert.match(missingModel.stdout, /--model/);
+  assert.match(missingModel.stderr, /--model/);
   assert.deepEqual(await listRequirementFiles(cwd), []);
 
   const failingFetch = async () => {
@@ -1783,9 +1785,10 @@ test("Gemini malformed responses and invalid extraction data are rejected withou
     const result = await executeAsync(["requirements", "generate", taskId], cwd, { env });
     assert.equal(result.status, 1, testCase.name);
     for (const pattern of testCase.expected) {
-      assert.match(result.stdout, pattern, testCase.name);
+      assert.match(result.stderr, pattern, testCase.name);
     }
     assert.equal(result.stdout.includes(TEST_GEMINI_KEY), false, testCase.name);
+    assert.equal(result.stderr.includes(TEST_GEMINI_KEY), false, testCase.name);
     assert.deepEqual(await listRequirementFiles(cwd), [], testCase.name);
   }
 
@@ -1793,6 +1796,89 @@ test("Gemini malformed responses and invalid extraction data are rejected withou
   mock.setModelHandler(() => ({ status: 200, body: "not json" }));
   const badModelBody = await executeAsync(["requirements", "generate", taskId], cwd, { env });
   assert.equal(badModelBody.status, 1);
-  assert.match(badModelBody.stdout, /invalid model response/);
+  assert.match(badModelBody.stderr, /invalid model response/);
   assert.deepEqual(await listRequirementFiles(cwd), []);
+});
+
+test("requirements generate JSON mode returns JSON and keeps provider failures off stdout", async (t) => {
+  const cwd = await tempProject(t);
+  await writeProjectConfig(cwd);
+  await writeTask(cwd);
+  let shouldFail = false;
+  const { endpoint, requests } = await startMockOllama(t, {
+    chatHandler: (body) =>
+      shouldFail
+        ? { status: 500, body: { error: "model crashed" } }
+        : {
+            status: 200,
+            body: {
+              model: body.model,
+              message: { role: "assistant", content: JSON.stringify(makeRawExtraction()) },
+              done: true,
+            },
+          },
+  });
+  await writeProjectConfig(cwd, {
+    requirementsExtraction: {
+      provider: "ollama",
+      model: "mock-model",
+      providers: { ollama: { endpoint } },
+    },
+  });
+
+  let result = await executeAsync(["requirements", "generate", taskId, "--json"], cwd);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.taskId, taskId);
+  assert.equal(payload.version, 1);
+  assert.equal(payload.status, "draft");
+  assert.equal(payload.counts.requirements, 4);
+  assert.equal(payload.provider.id, "ollama");
+  assert.match(payload.path, /\.agent-qa/);
+  assert.equal(payload.set.taskId, taskId);
+
+  shouldFail = true;
+  result = await executeAsync(["requirements", "generate", taskId, "--json"], cwd);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  const failure = JSON.parse(result.stderr);
+  assert.equal(failure.ok, false);
+  assert.equal(failure.error.code, "PROVIDER_REQUEST_FAILED");
+  assert.match(failure.error.message, /Ollama returned HTTP 500/);
+  assert.equal((await listRequirementFiles(cwd)).length, 1);
+  const requestCount = requests.length;
+
+  await writeProjectConfig(cwd, {
+    requirementsExtraction: {
+      provider: "ollama",
+      model: "mock-model",
+      providers: { ollama: { endpoint: "https://user:TOPSECRET@[" } },
+    },
+  });
+  result = await executeAsync(["requirements", "generate", taskId, "--json"], cwd);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr.includes("TOPSECRET"), false);
+  let invalid = JSON.parse(result.stderr);
+  assert.equal(invalid.error.code, "INVALID_ENDPOINT");
+  assert.match(invalid.error.message, /Invalid endpoint URL/);
+
+  await writeProjectConfig(cwd, {
+    requirementsExtraction: {
+      provider: "ollama",
+      model: "mock-model",
+      providers: {
+        ollama: { endpoint: "http://localhost:11434/api?token=ENDPOINT-SECRET" },
+      },
+    },
+  });
+  result = await executeAsync(["requirements", "generate", taskId, "--json"], cwd);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr.includes("ENDPOINT-SECRET"), false);
+  invalid = JSON.parse(result.stderr);
+  assert.equal(invalid.error.code, "INVALID_ENDPOINT");
+  assert.match(invalid.error.message, /query string or fragment/);
+  assert.equal(requests.length, requestCount);
 });

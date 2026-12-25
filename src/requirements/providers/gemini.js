@@ -20,7 +20,7 @@ function normalizeModel(model) {
     .replace(/^models\//, "");
   if (!value) {
     throw new RequirementsError(
-      "A Gemini model is required. Run 'agent-qa requirements configure --provider gemini --model <model>' first.",
+      "A Gemini model is required. Run 'veriqo requirements configure --provider gemini --model <model>' first.",
       "PROVIDER_NOT_CONFIGURED",
     );
   }
@@ -104,7 +104,7 @@ function failureForStatus(status, { url, model, detail, apiKey, checkingModel = 
   if (status === 404) {
     if (checkingModel) {
       return new RequirementsError(
-        `Model "${model}" is not available in the Gemini API (HTTP 404 from ${url}). Check the model name with 'agent-qa requirements configure --provider gemini --model <model>' and try again.${suffix}`,
+        `Model "${model}" is not available in the Gemini API (HTTP 404 from ${url}). Check the model name with 'veriqo requirements configure --provider gemini --model <model>' and try again.${suffix}`,
         "MODEL_NOT_AVAILABLE",
       );
     }

@@ -1,0 +1,7 @@
+{
+  "steps": [
+    { "action": "goto", "path": "/" },
+    { "action": "expect-visible", "locator": { "label": "Email address" } },
+    { "action": "expect-visible", "locator": { "role": "button", "name": "Sign in" } }
+  ]
+}

@@ -1,0 +1,77 @@
+:root {
+  color-scheme: light;
+  font-family: system-ui, sans-serif;
+  color: #18212f;
+  background: #eef2f7;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  box-sizing: border-box;
+}
+
+.card {
+  width: min(420px, 100%);
+  background: #ffffff;
+  border: 1px solid #d7dfeb;
+  border-radius: 12px;
+  padding: 28px;
+  box-shadow: 0 12px 32px rgb(24 33 47 / 10%);
+}
+
+h1 {
+  margin-top: 0;
+  font-size: 1.6rem;
+}
+
+.intro {
+  color: #4b5b70;
+}
+
+form {
+  display: grid;
+  gap: 10px;
+}
+
+label {
+  font-weight: 600;
+}
+
+input[type="email"],
+input[type="password"] {
+  padding: 10px;
+  border: 1px solid #aebbd0;
+  border-radius: 6px;
+  font: inherit;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+button {
+  margin-top: 8px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 6px;
+  color: #ffffff;
+  background: #1d5fd1;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#status {
+  min-height: 1.5em;
+  font-weight: 600;
+}
+
+a {
+  color: #1d5fd1;
+}

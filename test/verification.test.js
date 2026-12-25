@@ -573,25 +573,23 @@ test("file inspection blocks traversal, secret paths, and symbolic-link escapes"
 
   await t.test("symbolic-link escapes are blocked", async (st) => {
     let fileLink = false;
-    let directoryLink = false;
     try {
       await symlink(join(outside, "escape.txt"), join(cwd, "link.txt"), "file");
       fileLink = true;
     } catch (error) {
-      if (!["EPERM", "EACCES", "UNKNOWN"].includes(error.code)) throw error;
-    }
-    if (!directoryLink) {
-      try {
-        await symlink(outside, join(cwd, "linked-dir"), process.platform === "win32" ? "junction" : "dir");
-        directoryLink = true;
-      } catch (error) {
-        if (!["EPERM", "EACCES", "UNKNOWN"].includes(error.code)) throw error;
+      if (
+        process.platform === "win32" &&
+        ["EPERM", "EACCES", "ENOTSUP", "ENOSYS", "UNKNOWN"].includes(error.code)
+      ) {
+        st.diagnostic(
+          `File symlinks are unavailable on Windows without Developer Mode or symlink privilege (${error.code}); directory junction escape check runs.`,
+        );
+      } else {
+        throw error;
       }
     }
-    if (!fileLink && !directoryLink) {
-      st.skip("Symbolic links are not available in this test environment.");
-      return;
-    }
+    await symlink(outside, join(cwd, "linked-dir"), process.platform === "win32" ? "junction" : "dir");
+    const directoryLink = true;
     if (fileLink) {
       const result = await inspectFile(cwd, "link.txt");
       assert.equal(result.outcome, "blocked");
@@ -741,7 +739,7 @@ test("verification produces all four verdicts, reports, and secret-safe evidence
   assert.ok(reportJson.limitations.some((item) => /No project tests, servers, commands, or browsers/.test(item)));
 
   const reportMarkdown = await readFile(reportMarkdownPath(cwd, runId), "utf8");
-  assert.match(reportMarkdown, /^# Agent QA Verification Report/);
+  assert.match(reportMarkdown, /^# Veriqo Verification Report/);
   assert.match(reportMarkdown, /Overall result: FAIL/);
   assert.match(reportMarkdown, /PASS: 2/);
   assert.match(reportMarkdown, /FAIL: 1/);
@@ -948,20 +946,20 @@ test("verify CLI reports help and errors for missing, invalid, and unapproved in
   const uninitialized = await tempDir(t);
   const uninitializedHelp = execute(["verify", "--help"], uninitialized);
   assert.equal(uninitializedHelp.status, 0, uninitializedHelp.stderr);
-  assert.match(uninitializedHelp.stdout, /Usage: agent-qa verify <command>/);
+  assert.match(uninitializedHelp.stdout, /Usage: veriqo verify <command>/);
   assert.match(uninitializedHelp.stdout, /plan <task-id>/);
   assert.match(uninitializedHelp.stdout, /run <run-id>/);
   assert.match(uninitializedHelp.stdout, /show <run-id>/);
   assert.match(uninitializedHelp.stdout, /does not run project code/);
   const noArgs = execute(["verify"], uninitialized);
   assert.equal(noArgs.status, 0, noArgs.stderr);
-  assert.match(noArgs.stdout, /Usage: agent-qa verify <command>/);
+  assert.match(noArgs.stdout, /Usage: veriqo verify <command>/);
   const unknown = execute(["verify", "bogus"], uninitialized);
   assert.equal(unknown.status, 1);
   assert.match(unknown.stderr, /Unknown verify command or option/);
   const missingTitle = execute(["verify", "plan"], uninitialized);
   assert.equal(missingTitle.status, 1);
-  assert.match(missingTitle.stderr, /Usage: agent-qa verify plan <task-id>/);
+  assert.match(missingTitle.stderr, /Usage: veriqo verify plan <task-id>/);
   const notInitialized = execute(["verify", "plan", taskId], uninitialized);
   assert.equal(notInitialized.status, 1);
   assert.match(notInitialized.stderr, /not initialized/);
@@ -991,7 +989,7 @@ test("verify CLI reports help and errors for missing, invalid, and unapproved in
   assert.match(invalidRunId.stderr, /Invalid verification run ID/);
   const wrongArgs = execute(["verify", "run"], cwd);
   assert.equal(wrongArgs.status, 1);
-  assert.match(wrongArgs.stderr, /Usage: agent-qa verify run <run-id>/);
+  assert.match(wrongArgs.stderr, /Usage: veriqo verify run <run-id>/);
   assert.ok(runId.startsWith("run-"));
 });
 

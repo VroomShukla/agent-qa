@@ -1,14 +1,18 @@
+import { isHelpArg, parseCommandArgs } from "../cli/args.js";
+import { COMMAND_ARGUMENT_SPECS } from "../cli/command-options.js";
+import {
+  redactEndpointFields,
+  safeEndpointDisplay,
+  validateHttpEndpoint,
+} from "../cli/endpoints.js";
+import { CliError, writeJson } from "../cli/errors.js";
+import { getHelpText, getUsage, requirementsHelpText } from "../cli/help.js";
 import { readProjectConfig, writeProjectConfig } from "../config.js";
+import { isStorageSafetyError } from "../storage/safe-storage.js";
 import { readTask } from "../tasks/store.js";
 import { RequirementsError } from "./errors.js";
 import { generateRequirementSet } from "./extract.js";
 import { getProvider, listProviders } from "./providers/index.js";
-import {
-  DEFAULT_GEMINI_ENDPOINT,
-  DEFAULT_GEMINI_MODEL,
-  GEMINI_API_KEY_ENV,
-} from "./providers/gemini.js";
-import { DEFAULT_OLLAMA_ENDPOINT } from "./providers/ollama.js";
 import {
   approveRequirementSet,
   getLatestApprovedRequirementSet,
@@ -18,161 +22,86 @@ import {
 } from "./store.js";
 import { validateRequirementSet } from "./validate.js";
 
-export const requirementsHelpText = `Usage: agent-qa requirements <command>
-
-Commands:
-  configure [options]              Configure the AI provider and model
-  generate <task-id>               Extract requirements from a captured task
-  list                             List generated requirement sets
-  show <task-id>                   Show the latest requirement set for a task
-  validate <task-id>               Validate the saved requirement set
-  approve <task-id>                Approve a reviewed requirement set
-  status <task-id>                 Show the requirement set status
-
-Configure usage:
-  agent-qa requirements configure [--provider <name>] [--model <model>] [--endpoint <url>]
-
-Configure options:
-  --provider <name>                AI provider: ollama (default) or gemini
-  --model <model>                  Model name for the provider
-  --endpoint <url>                 Provider endpoint (default depends on the provider)
-
-Provider setup:
-  ollama   Local Ollama server. Default endpoint: ${DEFAULT_OLLAMA_ENDPOINT}
-           Example: agent-qa requirements configure --provider ollama --model qwen2.5-coder:7b
-
-  gemini   Google Gemini API. Default model: ${DEFAULT_GEMINI_MODEL}
-           Default endpoint: ${DEFAULT_GEMINI_ENDPOINT}
-           API key: read from the ${GEMINI_API_KEY_ENV} environment variable.
-           Never put the API key in project configuration or in a command option.
-           1. Get an API key from https://aistudio.google.com/apikey
-           2. Set ${GEMINI_API_KEY_ENV} in your environment
-           3. Run: agent-qa requirements configure --provider gemini --model ${DEFAULT_GEMINI_MODEL}
-           4. Run: agent-qa requirements generate <task-id>
-`;
-
-const configureUsage =
-  "Usage: agent-qa requirements configure [--provider <name>] [--model <model>] [--endpoint <url>]";
+export { requirementsHelpText };
 
 function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function validateEndpointUrl(endpoint) {
-  let url;
-  try {
-    url = new URL(endpoint);
-  } catch {
-    return { error: `Invalid endpoint URL: ${endpoint}` };
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return { error: "Endpoint URL must start with http:// or https://." };
-  }
-  if (url.username || url.password) {
-    return {
-      error:
-        "Do not put credentials in the endpoint URL. Credentials are not stored in project configuration.",
-    };
-  }
-  if (url.search || url.hash) {
-    return {
-      error:
-        "Endpoint URL must not include a query string or fragment. Credentials are not stored in project configuration.",
-    };
-  }
-  return { url };
-}
-
-function apiKeyStatusLine(provider, env = process.env) {
+function apiKeyStatus(provider, env = process.env) {
   const envName = provider?.apiKeyEnvVar;
   if (!provider?.requiresApiKey || !envName) return null;
   const value = env?.[envName];
   const isSet = typeof value === "string" && value.trim().length > 0;
-  return isSet
-    ? `API key: ${envName} is set.`
-    : `API key: ${envName} is not set. Set it in your environment before you run 'agent-qa requirements generate'.`;
+  return {
+    envVar: envName,
+    set: isSet,
+    message: isSet
+      ? `${envName} is set.`
+      : `${envName} is not set. Set it in your environment before you run 'veriqo requirements generate'.`,
+  };
 }
 
-async function loadConfig(cwd, output) {
+function apiKeyStatusLine(provider, env = process.env) {
+  const status = apiKeyStatus(provider, env);
+  return status ? `API key: ${status.message}` : null;
+}
+
+async function loadConfig(cwd) {
   let config;
   try {
     config = await readProjectConfig(cwd);
   } catch (error) {
-    output.write(`${error.message}\n`);
-    return { code: 1, config: null };
+    throw new CliError(error.message, { code: "CONFIG_READ_FAILED", cause: error });
   }
   if (!config) {
-    output.write("Agent QA is not initialized in this project. Run 'agent-qa init' first.\n");
-    return { code: 1, config: null };
+    throw new CliError("Veriqo is not initialized in this project. Run 'veriqo init' first.", {
+      code: "NOT_INITIALIZED",
+      hint: "Run 'veriqo init' or 'veriqo setup --agent <name>' first.",
+    });
   }
-  return { code: 0, config };
+  return config;
 }
 
-async function loadTask(cwd, taskId, output) {
+async function loadTask(cwd, taskId, usage) {
   let task;
   try {
     task = await readTask(cwd, taskId);
   } catch (error) {
-    output.write(`${error.message}\n`);
-    return null;
+    if (isStorageSafetyError(error)) {
+      throw new CliError(error.message, { code: error.code, cause: error, usage });
+    }
+    throw new CliError(error.message, { code: "TASK_READ_FAILED", cause: error, usage });
   }
   if (!task) {
-    output.write(`Task not found: ${taskId}\n`);
-    return null;
+    throw new CliError(`Task not found: ${taskId}`, { code: "TASK_NOT_FOUND", usage });
   }
   return task;
 }
 
-function parseConfigureArgs(args) {
-  const options = {};
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === "--provider" || arg === "--model" || arg === "--endpoint") {
-      const value = args[index + 1];
-      if (value === undefined || value === "") {
-        return { error: `Missing value for ${arg}.` };
-      }
-      options[arg.slice(2)] = value;
-      index += 1;
-    } else if (
-      arg.startsWith("--provider=") ||
-      arg.startsWith("--model=") ||
-      arg.startsWith("--endpoint=")
-    ) {
-      const equals = arg.indexOf("=");
-      const key = arg.slice(2, equals);
-      const value = arg.slice(equals + 1);
-      if (!value) return { error: `Missing value for --${key}.` };
-      options[key] = value;
-    } else if (arg.startsWith("--")) {
-      const credentialHint = /key|token|secret|password/i.test(arg)
-        ? " Credentials are not stored in project configuration."
-        : "";
-      return { error: `Unknown configure option: ${arg}.${credentialHint}` };
-    } else {
-      return { error: `Unexpected argument: ${arg}.` };
-    }
-  }
-  return { options };
+function requirementsUsage(key) {
+  return getUsage(key);
 }
 
 async function runConfigureCommand({ args, cwd, output }) {
-  if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
-    output.write(requirementsHelpText);
+  const { options: optionSpec, ...parseOptions } =
+    COMMAND_ARGUMENT_SPECS["requirements configure"];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: requirementsUsage("requirements configure"),
+    unknownOptionPrefix: "Unknown configure option",
+    ...parseOptions,
+  });
+  if (parsed.help) {
+    output.write(getHelpText("requirements configure"));
     return 0;
   }
-  const { config, code } = await loadConfig(cwd, output);
-  if (code !== 0) return code;
-
-  const parsed = parseConfigureArgs(args);
-  if (parsed.error) {
-    output.write(`${parsed.error}\n${configureUsage}\n`);
-    return 1;
-  }
+  const config = await loadConfig(cwd);
   const options = parsed.options;
   const current = isPlainObject(config.requirementsExtraction) ? config.requirementsExtraction : {};
+  const hasUpdate =
+    options.provider !== undefined || options.model !== undefined || options.endpoint !== undefined;
 
-  if (Object.keys(options).length === 0) {
+  if (!hasUpdate) {
     const providerId =
       typeof current.provider === "string" && current.provider.trim()
         ? current.provider
@@ -187,18 +116,35 @@ async function runConfigureCommand({ args, cwd, output }) {
       typeof current.provider === "string" && current.provider.trim()
         ? getProvider(current.provider)
         : null;
-    const endpoint =
+    const configuredEndpoint =
       typeof providerConfig.endpoint === "string" && providerConfig.endpoint.trim()
         ? providerConfig.endpoint
-        : provider?.defaultEndpoint ?? "not set";
+        : provider?.defaultEndpoint ?? null;
+    const keyStatus = apiKeyStatus(provider);
+    const safeConfiguredEndpoint =
+      configuredEndpoint === null ? null : safeEndpointDisplay(configuredEndpoint);
+    if (options.json) {
+      writeJson(output, {
+        configured: Boolean(provider),
+        provider: { id: provider?.id ?? (provider ? providerId : null), name: provider?.name ?? null },
+        model: typeof current.model === "string" && current.model ? current.model : null,
+        endpoint: safeConfiguredEndpoint,
+        apiKey: keyStatus
+          ? { envVar: keyStatus.envVar, set: keyStatus.set }
+          : null,
+      });
+      return 0;
+    }
+    const endpoint = safeConfiguredEndpoint ?? "not set";
     output.write("Requirement extraction configuration:\n");
     output.write(`Provider: ${providerId}\n`);
-    output.write(`Model: ${typeof current.model === "string" && current.model ? current.model : "not configured"}\n`);
-    output.write(`Endpoint: ${endpoint}\n`);
-    const keyLine = apiKeyStatusLine(provider);
-    if (keyLine) output.write(`${keyLine}\n`);
     output.write(
-      "To change it, run 'agent-qa requirements configure --provider ollama --model <model>' or 'agent-qa requirements configure --provider gemini --model <model>'.\n",
+      `Model: ${typeof current.model === "string" && current.model ? current.model : "not configured"}\n`,
+    );
+    output.write(`Endpoint: ${endpoint}\n`);
+    if (keyStatus) output.write(`API key: ${keyStatus.message}\n`);
+    output.write(
+      "To change it, run 'veriqo requirements configure --provider ollama --model <model>' or 'veriqo requirements configure --provider gemini --model <model>'.\n",
     );
     return 0;
   }
@@ -214,12 +160,15 @@ async function runConfigureCommand({ args, cwd, output }) {
     .toLowerCase();
   const provider = getProvider(providerId);
   if (!provider) {
-    output.write(
+    throw new CliError(
       `Unknown AI provider: ${providerId}. Available providers: ${listProviders()
         .map((item) => item.id)
-        .join(", ")}.\n`,
+        .join(", ")}.`,
+      {
+        code: "UNKNOWN_PROVIDER",
+        usage: requirementsUsage("requirements configure"),
+      },
     );
-    return 1;
   }
 
   const currentProviders = isPlainObject(current.providers) ? current.providers : {};
@@ -234,9 +183,11 @@ async function runConfigureCommand({ args, cwd, output }) {
         : typeof provider.defaultModel === "string"
           ? provider.defaultModel
           : "";
-  if (!model) {
-    output.write(`A model is required. Use --model <model>.\n${configureUsage}\n`);
-    return 1;
+  if (!model?.trim()) {
+    throw new CliError("A model is required. Use --model <model>.", {
+      code: "MODEL_REQUIRED",
+      usage: requirementsUsage("requirements configure"),
+    });
   }
 
   const supportsEndpoint =
@@ -250,18 +201,22 @@ async function runConfigureCommand({ args, cwd, output }) {
             currentProviderConfig.endpoint.trim()
           ? currentProviderConfig.endpoint.trim()
           : provider.defaultEndpoint;
-    const validated = validateEndpointUrl(candidate);
+    const validated = validateHttpEndpoint(candidate);
     if (validated.error) {
-      output.write(`${validated.error}\n`);
-      return 1;
+      throw new CliError(validated.error, {
+        code: "INVALID_ENDPOINT",
+        usage: requirementsUsage("requirements configure"),
+      });
     }
     endpoint =
       typeof provider.normalizeEndpoint === "function"
         ? provider.normalizeEndpoint(validated.url.toString())
         : validated.url.toString().replace(/\/+$/, "");
   } else if (options.endpoint !== undefined) {
-    output.write(`The ${provider.name} provider does not use --endpoint in this version.\n`);
-    return 1;
+    throw new CliError(`The ${provider.name} provider does not use --endpoint in this version.`, {
+      code: "INVALID_ENDPOINT",
+      usage: requirementsUsage("requirements configure"),
+    });
   }
 
   const nextProviders = {
@@ -279,17 +234,8 @@ async function runConfigureCommand({ args, cwd, output }) {
   };
   await writeProjectConfig(cwd, config);
 
-  output.write("Requirement extraction configured.\n");
-  output.write(`Provider: ${provider.name} (${providerId})\n`);
-  output.write(`Model: ${model}\n`);
-  if (endpoint !== undefined) output.write(`Endpoint: ${endpoint}\n`);
-  const keyLine = apiKeyStatusLine(provider);
-  if (keyLine) output.write(`${keyLine}\n`);
-  if (provider.requiresApiKey) {
-    output.write(
-      `Note: Task prompts and follow-up instructions will be sent to the ${provider.name} API when you generate requirements. The API key is not stored in project configuration.\n`,
-    );
-  }
+  const keyStatus = apiKeyStatus(provider);
+  let warning = null;
   if (endpoint !== undefined) {
     const host = new URL(endpoint).hostname;
     const localHosts = ["localhost", "127.0.0.1", "::1", "[::1]"];
@@ -299,62 +245,117 @@ async function runConfigureCommand({ args, cwd, output }) {
           ? new URL(provider.defaultEndpoint).hostname
           : null;
       if (defaultHost && host !== defaultHost) {
-        output.write(
-          `Warning: this endpoint is not the ${provider.name} address. Task prompts will be sent to this server.\n`,
-        );
+        warning = `this endpoint is not the ${provider.name} address. Task prompts will be sent to this server.`;
       }
     } else if (!localHosts.includes(host)) {
-      output.write(
-        "Warning: this endpoint is not a local address. Task prompts will be sent to this server.\n",
-      );
+      warning = "this endpoint is not a local address. Task prompts will be sent to this server.";
     }
   }
+
+  const safeEndpoint = endpoint === undefined ? null : safeEndpointDisplay(endpoint);
+  if (options.json) {
+    writeJson(output, {
+      ok: true,
+      configured: true,
+      provider: { id: providerId, name: provider.name },
+      model,
+      endpoint: safeEndpoint,
+      apiKey: keyStatus ? { envVar: keyStatus.envVar, set: keyStatus.set } : null,
+      warning,
+    });
+    return 0;
+  }
+  output.write("Requirement extraction configured.\n");
+  output.write(`Provider: ${provider.name} (${providerId})\n`);
+  output.write(`Model: ${model}\n`);
+  if (safeEndpoint !== null) output.write(`Endpoint: ${safeEndpoint}\n`);
+  if (keyStatus) output.write(`API key: ${keyStatus.message}\n`);
+  if (provider.requiresApiKey) {
+    output.write(
+      `Note: Task prompts and follow-up instructions will be sent to the ${provider.name} API when you generate requirements. The API key is not stored in project configuration.\n`,
+    );
+  }
+  if (warning) output.write(`Warning: ${warning}\n`);
   return 0;
 }
 
-async function runGenerateCommand({ args, cwd, output }) {
-  if (args.length !== 1) {
-    output.write("Usage: agent-qa requirements generate <task-id>\n");
-    return 1;
-  }
-  const { config, code } = await loadConfig(cwd, output);
-  if (code !== 0) return code;
+function parseOnePositional(args, key, helpText) {
+  const { options: optionSpec, ...parseOptions } = COMMAND_ARGUMENT_SPECS[key];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: getUsage(key),
+    ...parseOptions,
+  });
+  if (parsed.help) return { helpText };
+  return { ...parsed, json: parsed.options.json === true, positional: parsed.positionals[0] };
+}
 
-  try {
-    const { set, path } = await generateRequirementSet({ cwd, taskId: args[0], config });
-    output.write(`Generated requirement set v${set.version} for task ${set.taskId}.\n`);
-    output.write(`Status: ${set.status}\n`);
-    output.write(`Requirements: ${set.requirements.length}\n`);
-    output.write(`Ambiguities: ${set.ambiguities.length}\n`);
-    output.write(`Unresolved questions: ${set.unresolvedQuestions.length}\n`);
-    output.write(`Conflicts: ${set.conflicts.length}\n`);
-    output.write(`Provider: ${set.provider.name} (${set.provider.id}), model: ${set.provider.model}\n`);
-    output.write(`Saved: ${path}\n`);
-    output.write(
-      `Review the JSON file, then run 'agent-qa requirements validate ${set.taskId}' and 'agent-qa requirements approve ${set.taskId}'.\n`,
-    );
+async function runGenerateCommand({ args, cwd, output }) {
+  const { options: optionSpec, ...parseOptions } =
+    COMMAND_ARGUMENT_SPECS["requirements generate"];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: requirementsUsage("requirements generate"),
+    ...parseOptions,
+  });
+  if (parsed.help) {
+    output.write(getHelpText("requirements generate"));
     return 0;
-  } catch (error) {
-    if (error instanceof RequirementsError) {
-      output.write(`${error.message}\n`);
-      return 1;
-    }
-    throw error;
   }
+  const config = await loadConfig(cwd);
+  const taskId = parsed.positionals[0];
+  const { set, path } = await generateRequirementSet({ cwd, taskId, config });
+  if (parsed.options.json) {
+    writeJson(output, {
+      taskId: set.taskId,
+      version: set.version,
+      status: set.status,
+      counts: {
+        requirements: set.requirements.length,
+        ambiguities: set.ambiguities.length,
+        unresolvedQuestions: set.unresolvedQuestions.length,
+        conflicts: set.conflicts.length,
+      },
+      provider: redactEndpointFields(set.provider),
+      path,
+      set: redactEndpointFields(set),
+    });
+    return 0;
+  }
+  output.write(`Generated requirement set v${set.version} for task ${set.taskId}.\n`);
+  output.write(`Status: ${set.status}\n`);
+  output.write(`Requirements: ${set.requirements.length}\n`);
+  output.write(`Ambiguities: ${set.ambiguities.length}\n`);
+  output.write(`Unresolved questions: ${set.unresolvedQuestions.length}\n`);
+  output.write(`Conflicts: ${set.conflicts.length}\n`);
+  output.write(`Provider: ${set.provider.name} (${set.provider.id}), model: ${set.provider.model}\n`);
+  output.write(`Saved: ${path}\n`);
+  output.write(
+    `Review the JSON file, then run 'veriqo requirements validate ${set.taskId}' and 'veriqo requirements approve ${set.taskId}'.\n`,
+  );
+  return 0;
 }
 
 async function runListCommand({ args, cwd, output }) {
-  if (args.length > 0) {
-    output.write("Usage: agent-qa requirements list\n");
-    return 1;
+  const { options: optionSpec, ...parseOptions } =
+    COMMAND_ARGUMENT_SPECS["requirements list"];
+  const parsed = parseCommandArgs(args, optionSpec, {
+    usage: requirementsUsage("requirements list"),
+    ...parseOptions,
+  });
+  if (parsed.help) {
+    output.write(getHelpText("requirements list"));
+    return 0;
   }
-  const { code } = await loadConfig(cwd, output);
-  if (code !== 0) return code;
-
+  await loadConfig(cwd);
   const sets = await listRequirementSets(cwd);
+  if (parsed.options.json) {
+    writeJson(output, { requirementSets: sets.map((set) => redactEndpointFields(set)) });
+    return 0;
+  }
   if (sets.length === 0) {
     output.write("No requirement sets.\n");
-    output.write("Run 'agent-qa requirements generate <task-id>' to extract requirements from a captured task.\n");
+    output.write(
+      "Run 'veriqo requirements generate <task-id>' to extract requirements from a captured task.\n",
+    );
     return 0;
   }
   output.write(`Requirement sets (${sets.length}):\n`);
@@ -389,31 +390,31 @@ function formatSource(source) {
 }
 
 async function runShowCommand({ args, cwd, output }) {
-  if (args.length !== 1) {
-    output.write("Usage: agent-qa requirements show <task-id>\n");
-    return 1;
+  const parsed = parseOnePositional(args, "requirements show", getHelpText("requirements show"));
+  if (parsed.helpText) {
+    output.write(parsed.helpText);
+    return 0;
   }
-  const { code } = await loadConfig(cwd, output);
-  if (code !== 0) return code;
-
-  const taskId = args[0];
-  const task = await loadTask(cwd, taskId, output);
-  if (!task) return 1;
-
+  await loadConfig(cwd);
+  const taskId = parsed.positional;
+  await loadTask(cwd, taskId, requirementsUsage("requirements show"));
   let set;
   try {
     set = await readRequirementSet(cwd, taskId);
   } catch (error) {
-    if (error instanceof RequirementsError) {
-      output.write(`${error.message}\n`);
-      return 1;
-    }
+    if (error instanceof RequirementsError) throw error;
     throw error;
   }
   if (!set) {
-    output.write(`No requirement set found for task ${taskId}.\n`);
-    output.write(`Run 'agent-qa requirements generate ${taskId}' to create one.\n`);
-    return 1;
+    throw new CliError(`No requirement set found for task ${taskId}.`, {
+      code: "REQUIREMENT_SET_NOT_FOUND",
+      hint: `Run 'veriqo requirements generate ${taskId}' to create one.`,
+      usage: requirementsUsage("requirements show"),
+    });
+  }
+  if (parsed.json) {
+    writeJson(output, { set: redactEndpointFields(set) });
+    return 0;
   }
 
   const requirements = Array.isArray(set.requirements) ? set.requirements : [];
@@ -427,7 +428,7 @@ async function runShowCommand({ args, cwd, output }) {
   lines.push(
     `Provider: ${set.provider?.name ?? "unknown"} (${set.provider?.id ?? "unknown"}), model: ${
       set.provider?.model ?? "unknown"
-    }${set.provider?.endpoint ? `, endpoint: ${set.provider.endpoint}` : ""}`,
+    }${set.provider?.endpoint ? `, endpoint: ${safeEndpointDisplay(set.provider.endpoint)}` : ""}`,
   );
   lines.push(`Requirements (${requirements.length}):`);
 
@@ -447,12 +448,16 @@ async function runShowCommand({ args, cwd, output }) {
       lines.push("   Assumptions:");
       for (const assumption of requirement.assumptions) lines.push(`     - ${assumption}`);
     }
-    const ambiguityImpact = requirement?.ambiguityImpact ? ` [impact: ${requirement.ambiguityImpact}]` : "";
+    const ambiguityImpact = requirement?.ambiguityImpact
+      ? ` [impact: ${requirement.ambiguityImpact}]`
+      : "";
     const missingImpact = requirement?.missingInformationImpact
       ? ` [impact: ${requirement.missingInformationImpact}]`
       : "";
     lines.push(`   Ambiguity: ${requirement?.ambiguity ?? "none"}${ambiguityImpact}`);
-    lines.push(`   Missing information: ${requirement?.missingInformation ?? "none"}${missingImpact}`);
+    lines.push(
+      `   Missing information: ${requirement?.missingInformation ?? "none"}${missingImpact}`,
+    );
   });
 
   const ambiguities = Array.isArray(set.ambiguities) ? set.ambiguities : [];
@@ -505,41 +510,71 @@ async function runShowCommand({ args, cwd, output }) {
   return 0;
 }
 
-async function runValidateCommand({ args, cwd, output }) {
-  if (args.length !== 1) {
-    output.write("Usage: agent-qa requirements validate <task-id>\n");
-    return 1;
-  }
-  const { code } = await loadConfig(cwd, output);
-  if (code !== 0) return code;
-
-  const taskId = args[0];
-  const task = await loadTask(cwd, taskId, output);
-  if (!task) return 1;
-
-  let set;
+async function loadRequirementSetOrThrow(cwd, taskId, usage) {
   try {
-    set = await readRequirementSet(cwd, taskId);
-  } catch (error) {
-    if (error instanceof RequirementsError) {
-      output.write(`${error.message}\n`);
-      return 1;
+    const set = await readRequirementSet(cwd, taskId);
+    if (!set) {
+      throw new CliError(`No requirement set found for task ${taskId}.`, {
+        code: "REQUIREMENT_SET_NOT_FOUND",
+        hint: `Run 'veriqo requirements generate ${taskId}' to create one.`,
+        usage,
+      });
     }
+    return set;
+  } catch (error) {
+    if (error instanceof CliError) throw error;
     throw error;
   }
-  if (!set) {
-    output.write(`No requirement set found for task ${taskId}.\n`);
-    output.write(`Run 'agent-qa requirements generate ${taskId}' to create one.\n`);
-    return 1;
-  }
+}
 
+async function runValidateCommand({ args, cwd, output }) {
+  const parsed = parseOnePositional(
+    args,
+    "requirements validate",
+    getHelpText("requirements validate"),
+  );
+  if (parsed.helpText) {
+    output.write(parsed.helpText);
+    return 0;
+  }
+  await loadConfig(cwd);
+  const taskId = parsed.positional;
+  const task = await loadTask(cwd, taskId, requirementsUsage("requirements validate"));
+  const set = await loadRequirementSetOrThrow(
+    cwd,
+    taskId,
+    requirementsUsage("requirements validate"),
+  );
   const validation = validateRequirementSet(set, { task });
   if (!validation.valid) {
+    if (parsed.json) {
+      writeJson(output, {
+        taskId,
+        version: set.version ?? null,
+        valid: false,
+        status: set.status ?? null,
+        errors: validation.errors,
+        set: redactEndpointFields(set),
+      });
+      return 1;
+    }
     output.write(
       `Requirement set validation failed for task ${taskId} (version ${set.version ?? "unknown"}):\n`,
     );
     for (const error of validation.errors) output.write(`  - ${error}\n`);
     return 1;
+  }
+  if (parsed.json) {
+    writeJson(output, {
+      taskId,
+      version: set.version,
+      valid: true,
+      status: set.status,
+      requirementsCount: set.requirements.length,
+      errors: [],
+      set: redactEndpointFields(set),
+    });
+    return 0;
   }
   output.write(`Requirement set for task ${taskId} (version ${set.version}) is valid.\n`);
   output.write(`Status: ${set.status}\n`);
@@ -548,34 +583,45 @@ async function runValidateCommand({ args, cwd, output }) {
 }
 
 async function runApproveCommand({ args, cwd, output }) {
-  if (args.length !== 1) {
-    output.write("Usage: agent-qa requirements approve <task-id>\n");
-    return 1;
+  const parsed = parseOnePositional(args, "requirements approve", getHelpText("requirements approve"));
+  if (parsed.helpText) {
+    output.write(parsed.helpText);
+    return 0;
   }
-  const { code } = await loadConfig(cwd, output);
-  if (code !== 0) return code;
-
-  const taskId = args[0];
-  const task = await loadTask(cwd, taskId, output);
-  if (!task) return 1;
-
-  let result;
-  try {
-    result = await approveRequirementSet(cwd, taskId, { task });
-  } catch (error) {
-    if (error instanceof RequirementsError) {
-      output.write(`${error.message}\n`);
-      return 1;
-    }
-    throw error;
-  }
+  await loadConfig(cwd);
+  const taskId = parsed.positional;
+  const task = await loadTask(cwd, taskId, requirementsUsage("requirements approve"));
+  const result = await approveRequirementSet(cwd, taskId, { task });
 
   if (!result.approved) {
+    if (parsed.json) {
+      writeJson(output, {
+        approved: false,
+        alreadyApproved: false,
+        reapproved: false,
+        taskId,
+        version: result.set?.version ?? null,
+        errors: result.validation?.errors ?? [],
+      });
+      return 1;
+    }
     output.write(
       `Requirement set validation failed for task ${taskId} (version ${result.set.version ?? "unknown"}). Approval was not granted:\n`,
     );
     for (const error of result.validation.errors) output.write(`  - ${error}\n`);
     return 1;
+  }
+  if (parsed.json) {
+    writeJson(output, {
+      approved: true,
+      alreadyApproved: result.alreadyApproved === true,
+      reapproved: result.reapproved === true,
+      taskId,
+      version: result.set.version,
+      approvedAt: result.set.approvedAt,
+      set: redactEndpointFields(result.set),
+    });
+    return 0;
   }
   if (result.alreadyApproved) {
     output.write(
@@ -595,40 +641,64 @@ async function runApproveCommand({ args, cwd, output }) {
 }
 
 async function runStatusCommand({ args, cwd, output }) {
-  if (args.length !== 1) {
-    output.write("Usage: agent-qa requirements status <task-id>\n");
-    return 1;
+  const parsed = parseOnePositional(args, "requirements status", getHelpText("requirements status"));
+  if (parsed.helpText) {
+    output.write(parsed.helpText);
+    return 0;
   }
-  const { code } = await loadConfig(cwd, output);
-  if (code !== 0) return code;
-
-  const taskId = args[0];
-  const task = await loadTask(cwd, taskId, output);
-  if (!task) return 1;
+  await loadConfig(cwd);
+  const taskId = parsed.positional;
+  await loadTask(cwd, taskId, requirementsUsage("requirements status"));
 
   let set;
   try {
     set = await readRequirementSet(cwd, taskId);
   } catch (error) {
-    if (error instanceof RequirementsError) {
-      output.write(`${error.message}\n`);
-      return 1;
-    }
+    if (error instanceof RequirementsError) throw error;
     throw error;
   }
   if (!set) {
+    if (parsed.json) {
+      writeJson(output, {
+        taskId,
+        requirementSet: null,
+        status: "not-generated",
+        latestApprovedVersion: null,
+      });
+      return 0;
+    }
     output.write(`Task: ${taskId}\n`);
     output.write("Requirement set: none\n");
     output.write("Status: not-generated\n");
-    output.write(`Run 'agent-qa requirements generate ${taskId}' to extract requirements.\n`);
+    output.write(`Run 'veriqo requirements generate ${taskId}' to extract requirements.\n`);
     return 0;
   }
 
   let latestApproved = null;
   try {
     latestApproved = await getLatestApprovedRequirementSet(cwd, taskId);
-  } catch {
+  } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     // Status still works if older files cannot be listed.
+  }
+
+  if (parsed.json) {
+    writeJson(output, {
+      taskId: set.taskId,
+      requirementSet: redactEndpointFields(set),
+      status: set.status,
+      latestApprovedVersion: latestApproved?.version ?? null,
+      counts: {
+        requirements: Array.isArray(set.requirements) ? set.requirements.length : 0,
+        ambiguities: Array.isArray(set.ambiguities) ? set.ambiguities.length : 0,
+        unresolvedQuestions: Array.isArray(set.unresolvedQuestions)
+          ? set.unresolvedQuestions.length
+          : 0,
+        conflicts: Array.isArray(set.conflicts) ? set.conflicts.length : 0,
+      },
+      requirementSetsFolder: requirementsDirectory(cwd),
+    });
+    return 0;
   }
 
   const lines = [
@@ -656,17 +726,16 @@ async function runStatusCommand({ args, cwd, output }) {
   return 0;
 }
 
-export async function runRequirementsCommand({
-  args = [],
-  cwd = process.cwd(),
-  output,
-  input,
-  errorOutput,
-}) {
-  const errors = errorOutput ?? output;
-  if (args.length === 0 || args[0] === "--help" || args[0] === "-h") {
+export async function runRequirementsCommand({ args = [], cwd = process.cwd(), output }) {
+  if (args.length === 0 || (args.length === 1 && isHelpArg(args[0]))) {
     output.write(requirementsHelpText);
     return 0;
+  }
+  if (isHelpArg(args[0])) {
+    throw new CliError(`Unexpected argument: ${args[1]}`, {
+      code: "INVALID_ARGUMENTS",
+      usage: requirementsUsage("requirements"),
+    });
   }
 
   const [command, ...rest] = args;
@@ -678,8 +747,9 @@ export async function runRequirementsCommand({
   if (command === "approve") return runApproveCommand({ args: rest, cwd, output });
   if (command === "status") return runStatusCommand({ args: rest, cwd, output });
 
-  errors.write(
-    `Unknown requirements command or option: ${args.join(" ")}\nRun 'agent-qa --help' to see available commands.\n`,
-  );
-  return 1;
+  throw new CliError(`Unknown requirements command or option: ${args.join(" ")}`, {
+    code: "UNKNOWN_COMMAND",
+    hint: "Run 'veriqo requirements --help' to see requirement commands.",
+    usage: requirementsUsage("requirements"),
+  });
 }

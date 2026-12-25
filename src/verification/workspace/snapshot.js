@@ -366,7 +366,7 @@ export function compareWorkspaceInventories(
   if (!sourceInventory) {
     return emptyChangeResult(
       "unavailable",
-      ["The source run has no file inventory. It may have been created by an older Agent QA version."],
+      ["The source run has no file inventory. It may have been created by an older Veriqo version."],
       common,
     );
   }

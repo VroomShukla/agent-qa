@@ -1,26 +1,56 @@
 {
-  "name": "agent-qa",
+  "name": "veriqo",
   "version": "0.1.0",
-  "description": "An independent QA system for AI coding agents.",
+  "description": "Veriqo is an independent QA and verification system for AI coding agents.",
   "type": "module",
   "bin": {
-    "agent-qa": "./bin/agent-qa.js"
+    "veriqo": "./bin/agent-qa.js"
   },
   "exports": {
     ".": "./src/cli.js"
   },
   "files": [
     "bin/",
-    "src/"
+    "src/",
+    "scripts/",
+    "docs/",
+    "examples/",
+    "CONTRIBUTING.md",
+    "CHANGELOG.md"
   ],
   "scripts": {
     "start": "node ./bin/agent-qa.js",
     "build": "node ./scripts/check-syntax.js",
-    "test": "node --test",
-    "agent-qa": "node ./bin/agent-qa.js"
+    "test": "node ./scripts/run-tests.mjs",
+    "test:offline": "node ./scripts/run-tests.mjs offline",
+    "test:package": "node ./scripts/run-tests.mjs package",
+    "test:browser": "node ./scripts/run-tests.mjs browser",
+    "test:real-agents": "node ./scripts/run-tests.mjs real-agents",
+    "veriqo": "node ./bin/agent-qa.js"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/VroomShukla/agent-qa.git"
+  },
+  "homepage": "https://github.com/VroomShukla/agent-qa#readme",
+  "bugs": {
+    "url": "https://github.com/VroomShukla/agent-qa/issues"
+  },
+  "keywords": [
+    "veriqo",
+    "qa",
+    "quality-assurance",
+    "ai",
+    "ai-agents",
+    "coding-agents",
+    "agent-verification",
+    "verification",
+    "requirements",
+    "testing",
+    "cli"
+  ],
   "engines": {
-    "node": ">=20"
+    "node": ">=24"
   },
   "license": "MIT"
 }

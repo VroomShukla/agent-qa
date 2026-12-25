@@ -1,6 +1,12 @@
 import { createHash } from "node:crypto";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  isStorageSafetyError,
+  readStorageDirectory,
+  readStorageFile,
+  writeFileAtomic,
+  writeFileExclusive,
+} from "../storage/safe-storage.js";
 import { isValidTaskId } from "../tasks/store.js";
 import { RequirementsError } from "./errors.js";
 import { validateRequirementSet } from "./validate.js";
@@ -46,7 +52,7 @@ async function listVersions(cwd, taskId) {
   if (!isValidTaskId(taskId)) return [];
   let files;
   try {
-    files = await readdir(requirementsDirectory(cwd));
+    files = await readStorageDirectory(cwd, requirementsDirectory(cwd));
   } catch (error) {
     if (error.code === "ENOENT") return [];
     throw error;
@@ -76,9 +82,12 @@ export async function readRequirementSetVersion(cwd, taskId, version) {
   const path = requirementSetPath(cwd, taskId, version);
   let text;
   try {
-    text = await readFile(path, "utf8");
+    text = await readStorageFile(cwd, path, { encoding: "utf8" });
   } catch (error) {
     if (error.code === "ENOENT") return null;
+    if (isStorageSafetyError(error)) {
+      throw new RequirementsError(error.message, error.code);
+    }
     throw new RequirementsError(
       `Could not read requirement set for task ${taskId} (version ${version}): ${error.message}`,
       "REQUIREMENT_SET_READ_FAILED",
@@ -107,7 +116,7 @@ export async function listRequirementSets(cwd) {
   const directory = requirementsDirectory(cwd);
   let files;
   try {
-    files = await readdir(directory);
+    files = await readStorageDirectory(cwd, directory);
   } catch (error) {
     if (error.code === "ENOENT") return [];
     throw error;
@@ -116,7 +125,9 @@ export async function listRequirementSets(cwd) {
   for (const file of files) {
     if (!file.endsWith(".json") || file.startsWith(".") || file.endsWith(".approval.json")) continue;
     try {
-      const set = JSON.parse(await readFile(join(directory, file), "utf8"));
+      const set = JSON.parse(
+        await readStorageFile(cwd, join(directory, file), { encoding: "utf8" }),
+      );
       if (
         set &&
         typeof set === "object" &&
@@ -126,7 +137,8 @@ export async function listRequirementSets(cwd) {
       ) {
         sets.push(set);
       }
-    } catch {
+    } catch (error) {
+      if (isStorageSafetyError(error)) throw error;
       // Skip unreadable files so one bad file does not break the list.
     }
   }
@@ -144,10 +156,9 @@ export async function getLatestApprovedRequirementSet(cwd, taskId) {
 }
 
 export async function saveRequirementSet(cwd, set) {
-  await mkdir(requirementsDirectory(cwd), { recursive: true });
   const path = requirementSetPath(cwd, set.taskId, set.version);
   try {
-    await writeFile(path, `${JSON.stringify(set, null, 2)}\n`, { encoding: "utf8", flag: "wx" });
+    await writeFileExclusive(cwd, path, `${JSON.stringify(set, null, 2)}\n`);
   } catch (error) {
     if (error.code === "EEXIST") {
       throw new RequirementsError(
@@ -162,7 +173,7 @@ export async function saveRequirementSet(cwd, set) {
 
 async function updateRequirementSet(cwd, set) {
   const text = serializeRequirementSet(set);
-  await writeFile(requirementSetPath(cwd, set.taskId, set.version), text, "utf8");
+  await writeFileAtomic(cwd, requirementSetPath(cwd, set.taskId, set.version), text);
   return text;
 }
 
@@ -170,9 +181,14 @@ export async function readApprovalRecord(cwd, taskId, version) {
   if (!isValidTaskId(taskId) || !Number.isInteger(version) || version < 1) return null;
   let text;
   try {
-    text = await readFile(approvalRecordPath(cwd, taskId, version), "utf8");
+    text = await readStorageFile(cwd, approvalRecordPath(cwd, taskId, version), {
+      encoding: "utf8",
+    });
   } catch (error) {
     if (error.code === "ENOENT") return null;
+    if (isStorageSafetyError(error)) {
+      throw new RequirementsError(error.message, error.code);
+    }
     throw new RequirementsError(
       `Could not read the approval record for task ${taskId} (version ${version}): ${error.message}`,
       "APPROVAL_RECORD_READ_FAILED",
@@ -187,11 +203,10 @@ export async function readApprovalRecord(cwd, taskId, version) {
 }
 
 async function writeApprovalRecord(cwd, record) {
-  await mkdir(requirementsDirectory(cwd), { recursive: true });
-  await writeFile(
+  await writeFileAtomic(
+    cwd,
     approvalRecordPath(cwd, record.taskId, record.version),
     `${JSON.stringify(record, null, 2)}\n`,
-    "utf8",
   );
   return record;
 }
@@ -224,15 +239,17 @@ export async function verifyRequirementApproval(
   if (contentSet.status !== REQUIREMENT_SET_STATUS.APPROVED) {
     return approvalFailure(
       "REQUIREMENT_SET_NOT_APPROVED",
-      `Requirement set v${version} for task ${taskId} is not approved. Run 'agent-qa requirements approve ${taskId}' first.`,
+      `Requirement set v${version} for task ${taskId} is not approved. Run 'veriqo requirements approve ${taskId}' first.`,
       { actualHash, set: contentSet },
     );
   }
 
-  const reapproveHint = `Run 'agent-qa requirements approve ${taskId}' again.`;
+  const reapproveHint = `Run 'veriqo requirements approve ${taskId}' again.`;
   let recordText;
   try {
-    recordText = await readFile(approvalRecordPath(cwd, taskId, version), "utf8");
+    recordText = await readStorageFile(cwd, approvalRecordPath(cwd, taskId, version), {
+      encoding: "utf8",
+    });
   } catch (error) {
     if (error.code === "ENOENT") {
       return approvalFailure(
@@ -241,6 +258,7 @@ export async function verifyRequirementApproval(
         { actualHash, set: contentSet },
       );
     }
+    if (isStorageSafetyError(error)) throw error;
     return approvalFailure(
       "APPROVAL_RECORD_INVALID",
       `Could not read the approval record for task ${taskId} (version ${version}). ${reapproveHint}`,
@@ -295,7 +313,7 @@ export async function approveRequirementSet(cwd, taskId, { task = null, now = ()
   const set = await readRequirementSet(cwd, taskId);
   if (!set) {
     throw new RequirementsError(
-      `No requirement set found for task ${taskId}. Run 'agent-qa requirements generate ${taskId}' first.`,
+      `No requirement set found for task ${taskId}. Run 'veriqo requirements generate ${taskId}' first.`,
       "REQUIREMENT_SET_NOT_FOUND",
     );
   }

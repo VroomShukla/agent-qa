@@ -286,8 +286,13 @@ test("workspace fingerprint is deterministic, excludes private and generated pat
     try {
       await symlink(join(outside, "secret.txt"), join(cwd, "linked.txt"), "file");
     } catch (error) {
-      if (["EPERM", "EACCES", "UNKNOWN"].includes(error.code)) {
-        st.skip("Symbolic links are not available in this test environment.");
+      if (
+        process.platform === "win32" &&
+        ["EPERM", "EACCES", "ENOTSUP", "ENOSYS", "UNKNOWN"].includes(error.code)
+      ) {
+        st.skip(
+          `File symlinks are unavailable on Windows without Developer Mode or symlink privilege (${error.code}). Directory junction tests still run.`,
+        );
         return;
       }
       throw error;
@@ -332,7 +337,7 @@ test("workspace fingerprint marks incomplete scans and records explicit limits",
   assert.equal(workspaceStatesEqualAndComplete(completeState, fileLimit), false);
 });
 
-test("Git change context parses paths, hides sensitive and Agent QA paths, and never stores diff content", async () => {
+test("Git change context parses paths, hides sensitive and Veriqo paths, and never stores diff content", async () => {
   const calls = [];
   const fakeGit = async ({ args, env }) => {
     calls.push({ args, env });
@@ -454,7 +459,7 @@ test("real Git working tree changes are captured as optional verification contex
   await writeProjectFile(cwd, "old.txt", "old content\n");
   runGit(cwd, ["init", "-q"]);
   runGit(cwd, ["config", "user.email", "qa@example.test"]);
-  runGit(cwd, ["config", "user.name", "Agent QA Test"]);
+  runGit(cwd, ["config", "user.name", "Veriqo Test"]);
   runGit(cwd, ["add", "."]);
   runGit(cwd, ["commit", "-qm", "initial"]);
   const commit = runGit(cwd, ["rev-parse", "HEAD"]);
@@ -950,7 +955,7 @@ test("completion trace links original and follow-up prompts, criterion results, 
     await writeProjectFile(setup.cwd, ".gitignore", ".agent-qa/\n");
     runGit(setup.cwd, ["init", "-q"]);
     runGit(setup.cwd, ["config", "user.email", "qa@example.test"]);
-    runGit(setup.cwd, ["config", "user.name", "Agent QA Test"]);
+    runGit(setup.cwd, ["config", "user.name", "Veriqo Test"]);
     runGit(setup.cwd, ["add", ".gitignore", "README.md", "FOLLOWUP.md"]);
     runGit(setup.cwd, ["commit", "-qm", "initial"]);
     await writeFile(join(setup.cwd, "README.md"), "# Demo\nOriginal feature and follow-up feature.\nEdited.\n");
@@ -1020,7 +1025,7 @@ test("verify completion CLI validates arguments, is read-only, and reports error
   const topHelp = execute(["--help"], cwd);
   assert.match(topHelp.stdout, /verify completion <task-id>/);
   assert.equal(execute(["verify", "completion"], cwd).status, 1);
-  assert.match(execute(["verify", "completion"], cwd).stderr, /Usage: agent-qa verify completion/);
+  assert.match(execute(["verify", "completion"], cwd).stderr, /Usage: veriqo verify completion/);
   assert.equal(execute(["verify", "completion", taskId, "--bogus"], cwd).status, 1);
   assert.equal(execute(["verify", "completion", taskId, "extra"], cwd).status, 1);
   const missingTask = execute(["verify", "completion", "task-missing"], cwd);

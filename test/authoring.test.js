@@ -427,6 +427,35 @@ async function rejectsWithCode(promiseFactory, code, pattern) {
   });
 }
 
+test("verify propose JSON mode keeps provider failures on stderr with empty stdout", async (t) => {
+  const { cwd } = await setupProject(t, {
+    requirements: [
+      makeRequirement("REQ-002", "Users can sign in.", [
+        "The login page shows a Sign in heading.",
+      ]),
+    ],
+  });
+  await approveProject(cwd);
+  const { runId } = await planProject(cwd);
+  const ollama = await startMockOllama(t);
+  await setAuthoringConfig(cwd, {
+    provider: "ollama",
+    model: "mock-model",
+    providers: { ollama: { endpoint: ollama.endpoint } },
+  });
+  ollama.setChatHandler(() => ({ status: 500, body: { error: "model crashed" } }));
+
+  const result = await runCli(["verify", "propose", runId, "--json"], cwd);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /Ollama returned HTTP 500/);
+  assert.match(result.stderr, /"code": "PROVIDER_REQUEST_FAILED"/);
+  await assert.rejects(
+    () => readFile(proposalsPath(cwd, runId), "utf8"),
+    (error) => error.code === "ENOENT",
+  );
+});
+
 test("authoring prompt tells the model to use exact label locators to avoid ambiguous substring matches", () => {
   assert.match(AUTHORING_SYSTEM_PROMPT, /label \(with optional exact\)/);
   assert.match(AUTHORING_SYSTEM_PROMPT, /Label locators support "exact": true\./);
@@ -655,7 +684,7 @@ test("safe authoring context filters secrets, enforces paths and limits, truncat
   await rejectsWithCode(
     () => collectAuthoringContext({ ...baseArgs, includeFiles: [".agent-qa/config.json"] }),
     "UNSAFE_CONTEXT_PATH",
-    /Agent QA private project data/,
+    /Veriqo private project data/,
   );
   await rejectsWithCode(
     () => collectAuthoringContext({ ...baseArgs, includeFiles: ["src/missing.md"] }),
@@ -689,7 +718,17 @@ test("safe authoring context filters secrets, enforces paths and limits, truncat
     await symlink(outsidePath, join(cwd, "linked-secret.txt"), "file");
     symlinkCreated = true;
   } catch (error) {
-    if (!["EPERM", "EACCES", "ENOSYS"].includes(error.code)) throw error;
+    if (
+      !(
+        process.platform === "win32" &&
+        ["EPERM", "EACCES", "ENOTSUP", "ENOSYS", "UNKNOWN"].includes(error.code)
+      )
+    ) {
+      throw error;
+    }
+    t.diagnostic(
+      `File symlinks are unavailable on Windows without Developer Mode or symlink privilege (${error.code}); linked-secret context assertion skipped.`,
+    );
   }
   if (symlinkCreated) {
     await rejectsWithCode(
@@ -946,7 +985,7 @@ test("proposals validate model output, reject unsafe checks, support human revie
   const planAfterAccept = await readFile(runPlanPath(cwd, runId), "utf8");
   result = await runCli(["verify", "proposal", "reject", runId, browserProp.id], cwd);
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /Usage: agent-qa verify proposal reject/);
+  assert.match(result.stderr, /Usage: veriqo verify proposal reject/);
   result = await runCli(["verify", "proposal", "reject", runId, browserProp.id, "--reason", ""], cwd);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /non-empty text value/);

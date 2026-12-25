@@ -1,5 +1,9 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join, resolve } from "node:path";
+import {
+  isStorageSafetyError,
+  readStorageFile,
+  writeFileAtomic,
+} from "./storage/safe-storage.js";
 
 export const configRelativePath = join(".agent-qa", "config.json");
 
@@ -8,9 +12,12 @@ export async function readProjectConfig(cwd = process.cwd()) {
   let text;
 
   try {
-    text = await readFile(path, "utf8");
+    text = await readStorageFile(resolve(cwd), path, { encoding: "utf8" });
   } catch (error) {
     if (error.code === "ENOENT") return null;
+    if (isStorageSafetyError(error)) {
+      throw new Error(`Could not read .agent-qa/config.json safely. ${error.message}`);
+    }
     throw error;
   }
 
@@ -20,15 +27,14 @@ export async function readProjectConfig(cwd = process.cwd()) {
       throw new Error("does not contain a valid configuration object");
     }
     return config;
-  } catch (error) {
-    throw new Error(`Could not read ${path}: ${error.message}`);
+  } catch {
+    throw new Error("Could not read .agent-qa/config.json. The file is not valid JSON.");
   }
 }
 
 export async function writeProjectConfig(cwd = process.cwd(), config) {
   const path = join(cwd, configRelativePath);
-  await mkdir(dirname(path), { recursive: true });
-  await writeFile(path, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  await writeFileAtomic(resolve(cwd), path, `${JSON.stringify(config, null, 2)}\n`);
   return path;
 }
 

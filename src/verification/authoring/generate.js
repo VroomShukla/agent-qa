@@ -1,3 +1,4 @@
+import { safeEndpointDisplay } from "../../cli/endpoints.js";
 import { readProjectConfig } from "../../config.js";
 import { buildRequirementScopeItems } from "../../requirements/scope.js";
 import { validateBrowserRecipe } from "../browser/recipe.js";
@@ -486,11 +487,15 @@ export async function prepareProposalContext({
 }) {
   let projectConfig = config;
   if (!projectConfig) {
-    projectConfig = await readProjectConfig(cwd);
+    try {
+      projectConfig = await readProjectConfig(cwd);
+    } catch (error) {
+      throw new VerificationError(error.message, "CONFIG_READ_FAILED");
+    }
   }
   if (!projectConfig) {
     throw new VerificationError(
-      "Agent QA is not initialized in this project. Run 'agent-qa init' first.",
+      "Veriqo is not initialized in this project. Run 'veriqo init' first.",
       "NOT_INITIALIZED",
     );
   }
@@ -498,7 +503,7 @@ export async function prepareProposalContext({
   const state = await loadRunAuthoringState({ cwd, runId });
   if (state.run.status !== VERIFICATION_RUN_STATUS.PLANNED) {
     throw new VerificationError(
-      `Verification run ${runId} is ${state.run.status}. Proposals can only be generated for planned runs. Create a new plan with 'agent-qa verify plan ${state.run.taskId}'.`,
+      `Verification run ${runId} is ${state.run.status}. Proposals can only be generated for planned runs. Create a new plan with 'veriqo verify plan ${state.run.taskId}'.`,
       "RUN_NOT_EDITABLE",
     );
   }
@@ -513,9 +518,10 @@ export async function prepareProposalContext({
   });
   const cloud = isCloudAuthoringProvider(selected.provider, selected.settings.endpoint);
   const cloudWarning = cloud
-    ? `Warning: project context will be sent to ${selected.provider.name} at ${
-        selected.settings.endpoint ?? "the provider endpoint"
-      }. Review the context preview before sending it.`
+    ? `Warning: project context will be sent to ${selected.provider.name} at ${safeEndpointDisplay(
+        selected.settings.endpoint,
+        { fallback: "the provider endpoint" },
+      )}. Review the context preview before sending it.`
     : null;
   return {
     ...state,

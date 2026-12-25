@@ -95,7 +95,7 @@ test("Antigravity install refuses to overwrite invalid hooks.json", async (t) =>
   assert.equal(await readFile(join(agentsDir, "hooks.json"), "utf8"), "not json\n");
 });
 
-test("Antigravity remove deletes only Agent QA hooks and script", async (t) => {
+test("Antigravity remove deletes only Veriqo hooks and script", async (t) => {
   const cwd = await tempProject(t);
   const agentsDir = join(cwd, ".agents");
   await mkdir(agentsDir, { recursive: true });

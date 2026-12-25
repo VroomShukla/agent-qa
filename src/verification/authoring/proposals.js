@@ -1,6 +1,10 @@
-import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { computeRequirementSetHash } from "../../requirements/store.js";
+import {
+  isStorageSafetyError,
+  readStorageFile,
+  writeFileAtomic,
+} from "../../storage/safe-storage.js";
 import { validateRequirementSet } from "../../requirements/validate.js";
 import { readTask } from "../../tasks/store.js";
 import { VERIFICATION_RUN_STATUS, VERIFICATION_METHODS, VERIFICATION_SCHEMA_VERSION } from "../constants.js";
@@ -132,8 +136,11 @@ export async function loadRunAuthoringState({ cwd, runId }) {
   }
   let snapshotText;
   try {
-    snapshotText = await readFile(runSnapshotPath(cwd, runId), "utf8");
+    snapshotText = await readStorageFile(cwd, runSnapshotPath(cwd, runId), {
+      encoding: "utf8",
+    });
   } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     throw new VerificationError(
       `Could not read the requirement snapshot for run ${runId}: ${error.code ?? "read error"}`,
       "SNAPSHOT_READ_FAILED",
@@ -157,7 +164,8 @@ export async function loadRunAuthoringState({ cwd, runId }) {
   let task = null;
   try {
     task = await readTask(cwd, run.taskId);
-  } catch {
+  } catch (error) {
+    if (isStorageSafetyError(error)) throw error;
     task = null;
   }
   const requirementValidation = validateRequirementSet(snapshot, { task });
@@ -298,7 +306,7 @@ export async function readProposalDocument({
   const path = proposalsPath(cwd, runId);
   let text;
   try {
-    text = await readFile(path, "utf8");
+    text = await readStorageFile(cwd, path, { encoding: "utf8" });
   } catch (error) {
     if (error.code === "ENOENT") {
       const doc = createEmptyProposalDocument({
@@ -308,6 +316,7 @@ export async function readProposalDocument({
       });
       return { doc, path, exists: false, changed: false, persisted: false };
     }
+    if (isStorageSafetyError(error)) throw error;
     throw new VerificationError(
       `Could not read proposal data for run ${runId}: ${error.code ?? "read error"}.`,
       "PROPOSALS_READ_FAILED",
@@ -327,7 +336,7 @@ export async function readProposalDocument({
   if (changed) {
     doc.updatedAt = toIso(now);
     if (persist && run.status === VERIFICATION_RUN_STATUS.PLANNED) {
-      await writeFile(path, serializeJson(doc), "utf8");
+      await writeFileAtomic(cwd, path, serializeJson(doc));
       return { doc, path, exists: true, changed: true, persisted: true };
     }
   }
@@ -336,7 +345,7 @@ export async function readProposalDocument({
 
 export async function writeProposalDocument(cwd, runId, doc) {
   const path = proposalsPath(cwd, runId);
-  await writeFile(path, serializeJson(doc), "utf8");
+  await writeFileAtomic(cwd, path, serializeJson(doc));
   return path;
 }
 
@@ -381,7 +390,7 @@ export async function acceptProposal({
   const { run, snapshot, plan } = state;
   if (run.status !== VERIFICATION_RUN_STATUS.PLANNED) {
     throw new VerificationError(
-      `Verification run ${runId} cannot accept proposals because it is ${run.status}. Create a new plan with 'agent-qa verify plan ${run.taskId}'.`,
+      `Verification run ${runId} cannot accept proposals because it is ${run.status}. Create a new plan with 'veriqo verify plan ${run.taskId}'.`,
       "RUN_NOT_EDITABLE",
     );
   }
@@ -416,7 +425,7 @@ export async function acceptProposal({
   }
   if (proposal.status === PROPOSAL_STATUS.STALE) {
     throw new VerificationError(
-      `Proposal ${proposalId} is stale and cannot be accepted: ${proposal.staleReason ?? "The proposal is outdated."} Run 'agent-qa verify propose ${runId}' to generate fresh proposals.`,
+      `Proposal ${proposalId} is stale and cannot be accepted: ${proposal.staleReason ?? "The proposal is outdated."} Run 'veriqo verify propose ${runId}' to generate fresh proposals.`,
       "PROPOSAL_STALE",
     );
   }
@@ -483,7 +492,7 @@ export async function acceptProposal({
   });
   doc.updatedAt = at;
 
-  await writeFile(runPlanPath(cwd, runId), serializeJson(validation.plan), "utf8");
+  await writeFileAtomic(cwd, runPlanPath(cwd, runId), serializeJson(validation.plan));
   await writeProposalDocument(cwd, runId, doc);
   return {
     proposal,

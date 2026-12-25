@@ -135,7 +135,7 @@ async function detectPackageManager(cwd, packageJson, warnings) {
   }
   if (declared) {
     warnings.push(
-      `The packageManager field uses unsupported manager "${declared}". Agent QA supports ${SUPPORTED_PACKAGE_MANAGERS.join(", ")}.`,
+      `The packageManager field uses unsupported manager "${declared}". Veriqo supports ${SUPPORTED_PACKAGE_MANAGERS.join(", ")}.`,
     );
   }
 
@@ -297,7 +297,7 @@ export async function discoverProjectTests({
     } else if (lifecycleHooks.length > 0 && manager.name !== "npm") {
       runnable = false;
       reason =
-        "This script has pre/post lifecycle hooks. Agent QA can disable those hooks only for npm, so this script is not offered for automatic execution.";
+        "This script has pre/post lifecycle hooks. Veriqo can disable those hooks only for npm, so this script is not offered for automatic execution.";
     }
 
     scripts.push({

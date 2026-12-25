@@ -1,3 +1,4 @@
+import { redactEndpointFields } from "../../cli/endpoints.js";
 import { buildRequirementScopeItems } from "../../requirements/scope.js";
 import { VERIFICATION_METHODS } from "../constants.js";
 import { VerificationError } from "../errors.js";
@@ -263,7 +264,7 @@ export function computeCoverage({
     error: proposalError ?? null,
   };
 
-  return redactDeep({
+  return redactEndpointFields(redactDeep({
     schemaVersion: 1,
     kind: "agent-qa-verification-coverage",
     generatedAt,
@@ -288,7 +289,7 @@ export function computeCoverage({
       })),
     requirements,
     gaps,
-  });
+  }));
 }
 
 export async function loadRunCoverage({
